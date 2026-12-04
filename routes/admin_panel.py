@@ -4156,8 +4156,12 @@ async def limpieza_borrar(request: Request, confirmar: str = Query("")):
 async def catalogo_de_todo(
     request: Request,
     q: str = Query("", max_length=100),
-    orden: str = Query("fecha", pattern="^(fecha|djs|titulo|artista|genero|bpm|tonalidad|energia|tipo|duracion)$"),
+    orden: str = Query("fecha", pattern="^(fecha|djs|titulo|artista|genero|bpm|tonalidad|energia|tipo|duracion|anio)$"),
     dir: str = Query("desc", pattern="^(asc|desc)$"),
+    # Las columnas que desempatan, en orden: «genero:asc,tonalidad:desc».
+    luego: str = Query("", max_length=200, pattern=r"^[a-z:,]*$"),
+    # La foto del orden de la primera página (`catalogo.py`).
+    foto: Optional[str] = Query(None, max_length=40, pattern="^[0-9a-f]*$"),
     genero: Optional[str] = Query(None, max_length=60),
     bpm_min: Optional[float] = Query(None, ge=0, le=400),
     bpm_max: Optional[float] = Query(None, ge=0, le=400),
@@ -4188,7 +4192,7 @@ async def catalogo_de_todo(
                 bpm_max=bpm_max, camelot=camelot, energia_min=energia_min,
                 energia_max=energia_max, tipo=tipo, plataforma=plataforma,
                 motor=motor, huella=huella, isrc=isrc, desde=desde,
-                hasta=hasta, cluster=cluster, dir=dir,
+                hasta=hasta, cluster=cluster, dir=dir, luego=luego, foto=foto,
                 pagina=pagina, por_pagina=por_pagina,
                 con_preview=_preview_exists, base_url=base_url)
         finally:

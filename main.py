@@ -1104,6 +1104,21 @@ def _aplanar_analisis_anidados():
 threading.Thread(target=_aplanar_analisis_anidados, daemon=True,
                  name='aplanar-analisis').start()
 
+
+# El año de las filas de antes de `tracks.year` (2026-12-04), para ordenar el
+# catálogo del panel por año. En segundo plano y por trozos; dice SIEMPRE
+# cuántas, también con 0.
+def _rellenar_el_anio():
+    try:
+        _n = db.rellenar_el_anio()
+        logger.info(f"[Tracks] {_n} filas con su año en tracks.year")
+    except Exception as _e:  # noqa: BLE001 - best-effort
+        logger.warning(f"[Tracks] rellenar tracks.year falló: {_e}")
+
+
+threading.Thread(target=_rellenar_el_anio, daemon=True,
+                 name='rellenar-anio').start()
+
 # El motor local manda a Render lo que gasta en AudD (ver
 # `_mandar_audd_a_render`): tras cada llamada, con un rato de espera, y una vez
 # al arrancar para recoger lo de antes.
