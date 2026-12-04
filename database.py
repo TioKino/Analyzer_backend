@@ -51,6 +51,18 @@ def _scrub_volatile_tokens(text: str) -> str:
 _FUERA_DEL_ANALISIS = ('chromaprint', 'analysis_json')
 
 
+def anio_de(valor) -> str:
+    """El año de un análisis («2019», 2019, «2019-05-03») como texto de cuatro
+    cifras, o '' si no lo hay. Es lo que guarda `tracks.year` (el catálogo del
+    panel ordena por ella)."""
+    m = re.search(r"(?<!\d)(1[89]\d\d|20\d\d|2100)(?!\d)", str(valor or ""))
+    return m.group(1) if m else ""
+
+
+def _anio_del_analisis(datos: Dict[str, Any]) -> str:
+    return anio_de(datos.get('year')) if isinstance(datos, dict) else ''
+
+
 def analisis_sin_anidar(datos: Dict[str, Any]) -> Dict[str, Any]:
     """El análisis que se guarda en `analysis_json`, sin anidar.
 
@@ -1062,14 +1074,22 @@ class AnalysisDB:
         # sale de su índice, sin leer la tabla.
         conn.execute(
             'CREATE INDEX IF NOT EXISTS idx_tracks_track_type ON tracks(track_type)')
-        # Y ordenarlo por columna como la biblioteca (2026-10-28): el título
-        # sin mayúsculas, y la tonalidad por su número (1A, 1B, 2A… 12B; por
-        # texto saldría 10A antes que 1A).
+        # Ordenarlo por columnas ENCADENADAS (`catalogo.py`, desde el
+        # 2026-12-04): un índice con las columnas de la tabla —sin el
+        # `analysis_json`— que la foto del orden lee entero. Sustituye a los
+        # dos de una columna del 2026-10-28, que no servían para encadenar.
+        # Y el año, que no tenía columna (estaba solo dentro del JSON; lo de
+        # antes lo rellena `rellenar_el_anio`, en segundo plano).
+        try:
+            conn.execute('ALTER TABLE tracks ADD COLUMN year TEXT')
+        except sqlite3.OperationalError:
+            pass  # Ya existe
+        conn.execute('DROP INDEX IF EXISTS idx_tracks_titulo')
+        conn.execute('DROP INDEX IF EXISTS idx_tracks_camelot_orden')
         conn.execute(
-            'CREATE INDEX IF NOT EXISTS idx_tracks_titulo ON tracks(title COLLATE NOCASE)')
-        conn.execute(
-            'CREATE INDEX IF NOT EXISTS idx_tracks_camelot_orden '
-            'ON tracks(CAST(camelot AS INTEGER), camelot)')
+            'CREATE INDEX IF NOT EXISTS idx_tracks_catalogo ON tracks('
+            'bpm, analyzed_at, artist, title, genre, camelot, energy_dj, '
+            'track_type, duration, year, id)')
 
         conn.commit()
         conn.close()
@@ -1727,6 +1747,37 @@ class AnalysisDB:
                     conn.commit()
             conn.commit()
             return arregladas
+        finally:
+            conn.close()
+
+    def rellenar_el_anio(self, lote: int = 500) -> int:
+        """Pone `tracks.year` a las filas de antes de la columna (2026-12-04),
+        con el año de su `analysis_json` ('' si no lo lleva: así no se vuelve a
+        mirar). Devuelve cuántas tocó. Idempotente y por trozos de `lote`
+        filas por `rowid`, con un commit por trozo: nunca la tabla entera en
+        memoria ni un cerrojo largo. Solo cambia esa columna."""
+        conn = self._open_conn()
+        try:
+            hechas, desde = 0, 0
+            while True:
+                filas = conn.execute(
+                    "SELECT rowid, analysis_json FROM tracks "
+                    "WHERE rowid > ? AND year IS NULL ORDER BY rowid LIMIT ?",
+                    (desde, lote)).fetchall()
+                if not filas:
+                    return hechas
+                cambios = []
+                for rowid, datos in filas:
+                    try:
+                        d = json.loads(datos or '{}')
+                    except (TypeError, ValueError):
+                        d = {}
+                    cambios.append((_anio_del_analisis(d if isinstance(d, dict) else {}),
+                                    rowid))
+                conn.executemany('UPDATE tracks SET year = ? WHERE rowid = ?', cambios)
+                conn.commit()
+                hechas += len(cambios)
+                desde = filas[-1][0]
         finally:
             conn.close()
 
@@ -2408,8 +2459,8 @@ class AnalysisDB:
                 (id, filename, artist, title, duration, bpm, key, camelot,
                  energy_dj, genre, track_type, analysis_json, analyzed_at,
                  fingerprint, chromaprint, acoustic_id, engine_source,
-                 analysis_version, isrc, platform)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 analysis_version, isrc, platform, year)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 track_data['id'],
                 track_data['filename'],
@@ -2449,6 +2500,8 @@ class AnalysisDB:
                 track_data.get('analysis_version'),
                 track_data.get('isrc'),
                 track_data.get('platform'),
+                # Su columna, para ordenar el catálogo por año ('' = no hay).
+                _anio_del_analisis(analysis_json_data),
             ))
 
             # Si el tema llega con cluster, lo que se guardó bajo su huella

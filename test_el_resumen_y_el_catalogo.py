@@ -250,7 +250,8 @@ def test_ordenar_por_columna_como_la_biblioteca(bd):
         return [t['fingerprint'] for t in catalogo.pagina_del_catalogo(
             bd, orden=orden, dir=dir)['temas']]
     assert fps('bpm', 'asc') == ['f1', 'f2', 'f5', 'f6', 'f3']
-    assert fps('bpm', 'desc') == ['f3', 'f6', 'f5', 'f2', 'f1']
+    # Empate a 125: desempatan artista y título, en ascendente (no el rowid).
+    assert fps('bpm', 'desc') == ['f3', 'f6', 'f5', 'f1', 'f2']
     assert fps('titulo', 'asc') == ['f3', 'f5', 'f1', 'f2', 'f6'], 'Age, Air, Domino…'
     assert fps('artista', 'asc')[:2] == ['f6', 'f3'], '«100%_raro», «Jam & Spoon»…'
     assert fps('artista', 'asc')[-2:] == ['f1', 'f2'], 'Oxia, y dentro, por título'
@@ -265,7 +266,7 @@ def test_ordenar_por_columna_como_la_biblioteca(bd):
     assert camelots == ['4A', '8A', '8A', '8A', '9A']
     # Lo que no tiene valor, al final en los dos sentidos.
     assert fps('duracion', 'asc')[:3] == ['f3', 'f1', 'f2']
-    assert fps('duracion', 'desc')[:3] == ['f2', 'f1', 'f3']
+    assert fps('duracion', 'desc')[:3] == ['f1', 'f2', 'f3'], 'empate: por título'
     assert set(fps('duracion', 'desc')[3:]) == {'f5', 'f6'}
     # Paginado sin perder ni repetir: los de valor y los de sin valor.
     vistos = []
@@ -288,11 +289,14 @@ def test_el_anio_sale_del_analisis(bd):
     assert temas['f1']['year'] is None
 
 
-def test_buscando_al_tope_el_total_es_o_mas(bd, monkeypatch):
+def test_buscando_se_mira_todo_lo_que_casa(bd, monkeypatch):
+    """Hasta el 2026-12-04 se miraban como mucho 2.000, las primeras POR
+    ARTISTA: ordenando por fecha no salían las más nuevas."""
     monkeypatch.setattr(catalogo, 'MAX_COINCIDENCIAS', 2)
-    p = catalogo.pagina_del_catalogo(bd, q='o')
-    assert p['al_tope'] is True and p['total'] == 2
-    assert catalogo.pagina_del_catalogo(bd, q='age')['al_tope'] is False
+    p = catalogo.pagina_del_catalogo(bd, q='o', orden='fecha', dir='desc')
+    assert p['al_tope'] is False
+    assert p['total'] == 5  # todos menos «Nadie», el de BPM 0
+    assert p['temas'][0]['fingerprint'] == 'f5', 'la más nueva primero'
 
 
 def test_las_opciones_de_los_filtros(bd):
@@ -343,9 +347,10 @@ def test_cada_consulta_entra_por_un_indice(bd):
                 'plataforma': 'windows', 'motor': 'sin_sellar', 'huella': 'con',
                 'isrc': 'sin', 'desde': '2026-01-01', 'hasta': '2026-12-31'},
                {'huella': 'sin', 'isrc': 'con', 'motor': 'render'},
-               *({'orden': o, 'dir': d} for o in catalogo.ORDENES
+               *({'orden': o, 'dir': d} for o in catalogo.COLUMNAS
                  for d in ('asc', 'desc')),
-               {'orden': 'genero', 'dir': 'asc', 'q': 'oxia'}):
+               {'orden': 'genero', 'dir': 'asc', 'q': 'oxia'},
+               {'orden': 'genero', 'dir': 'asc', 'luego': 'tonalidad:desc,bpm:asc'}):
         catalogo.pagina_del_catalogo(Espia(), **kw)
     catalogo.opciones_del_catalogo(Espia())
     assert len(planes) >= 12
@@ -441,3 +446,138 @@ def test_la_biblioteca_de_un_usuario_con_los_nombres_que_ve(tmp_path, monkeypatc
     r = cliente.get('/admin/catalogo/usuario/mac')
     assert r.status_code == 200, r.text
     assert len(r.json()['temas']) == 2
+
+
+# ── El orden encadenado y la foto (auditoría del 2026-12-04) ─────────────
+
+
+def _ins(bd, i, **kw):
+    v = dict(artist='A', title=f'T{i:03d}', bpm=128.0, camelot=None, genre=None,
+             energy_dj=None, track_type=None, duration=None,
+             analyzed_at=f'2026-10-01T10:00:{i % 60:02d}', year=None)
+    v.update(kw)
+    bd.execute(
+        "INSERT OR REPLACE INTO tracks (id, filename, artist, title, bpm, camelot, genre, "
+        "energy_dj, track_type, duration, analyzed_at, year, fingerprint, analysis_json) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (f'x{i}', 'f', v['artist'], v['title'], v['bpm'], v['camelot'], v['genre'],
+         v['energy_dj'], v['track_type'], v['duration'], v['analyzed_at'], v['year'],
+         f'x{i}', '{}'))
+
+
+def _todo(bd, **kw):
+    """Todas las páginas, de 3 en 3, con la foto de la primera."""
+    vistos, pag, foto = [], 0, None
+    while True:
+        p = catalogo.pagina_del_catalogo(bd, pagina=pag, por_pagina=3, foto=foto, **kw)
+        vistos += p['temas']
+        foto = p['foto']
+        if not p['hay_mas']:
+            return vistos
+        pag += 1
+
+
+def test_por_tonalidad_y_despues_por_genero(bd):
+    """Owner: «si ordeno por tonalidad y después por género deberían salirme
+    todos los del mismo género ordenados por tonalidad». El último clic manda
+    (`orden`) y el anterior desempata (`luego`)."""
+    bd.execute("DELETE FROM tracks")
+    datos = [('House', '9A'), ('Techno', '2B'), ('techno', '1A'), ('House', '1A'),
+             ('Techno', '12A'), (None, '3A'), ('Trance', None), ('House', None)]
+    for i, (g, k) in enumerate(datos):
+        _ins(bd, i, genre=g, camelot=k)
+    bd.commit()
+    temas = _todo(bd, orden='genero', dir='asc', luego='tonalidad:asc')
+    assert [(t['genre'], t['camelot']) for t in temas] == [
+        ('House', '1A'), ('House', '9A'), ('House', None),
+        ('techno', '1A'), ('Techno', '12A'), ('Techno', '2B'),
+        ('Trance', None), (None, '3A')]
+    # Y al revés: la tonalidad manda y el género desempata.
+    temas = _todo(bd, orden='tonalidad', dir='asc', luego='genero:asc')
+    assert [(t['camelot'], t['genre']) for t in temas][:4] == [
+        ('1A', 'House'), ('1A', 'techno'), ('3A', None), ('9A', 'House')]
+
+
+def test_el_texto_sin_mayusculas_ni_acentos_y_lo_vacio_al_final(bd):
+    bd.execute("DELETE FROM tracks")
+    for i, t in enumerate(['Zeta', 'ábaco', 'Abeto', '¡Hola!', ' espacio', '', None, 'Être']):
+        _ins(bd, i, title=t)
+    bd.commit()
+    asc = [t['title'] for t in _todo(bd, orden='titulo', dir='asc')]
+    assert asc[:6] == ['ábaco', 'Abeto', ' espacio', 'Être', '¡Hola!', 'Zeta']
+    desc = [t['title'] for t in _todo(bd, orden='titulo', dir='desc')]
+    assert desc[:6] == ['Zeta', '¡Hola!', 'Être', ' espacio', 'Abeto', 'ábaco']
+    assert set(asc[6:]) == set(desc[6:]) == {''}, 'sin título, al final en los dos'
+
+
+def test_la_tonalidad_como_la_biblioteca(bd):
+    """1A…12A y después 1B…12B, como `TrackSorter`; lo que no es un Camelot,
+    al final."""
+    bd.execute("DELETE FROM tracks")
+    for i, k in enumerate(['1B', '12A', 'Am', '10A', '2A', '1A', '08a', '']):
+        _ins(bd, i, camelot=k)
+    bd.commit()
+    assert [t['camelot'] for t in _todo(bd, orden='tonalidad', dir='asc')][:6] == [
+        '1A', '2A', '08a', '10A', '12A', '1B']
+
+
+def test_el_anio_tiene_columna_y_se_rellena(bd):
+    from database import AnalysisDB, anio_de
+    assert [anio_de(v) for v in (1992, '2019-05-03', 'x', None, '12345')] == [
+        '1992', '2019', '', '', '']
+    bd.execute("DELETE FROM tracks")
+    for i, a in enumerate([2001, None, '1985', '2019-05-03']):
+        bd.execute(
+            "INSERT INTO tracks (id, filename, artist, title, bpm, analyzed_at, "
+            "fingerprint, analysis_json) VALUES (?,?,?,?,?,?,?,?)",
+            (f'y{i}', 'f', 'A', f'T{i}', 128.0, '2026-10-01', f'y{i}',
+             json.dumps({'year': a} if a else {})))
+    bd.commit()
+    ruta = bd.execute("PRAGMA database_list").fetchone()[2]
+    assert AnalysisDB(ruta).rellenar_el_anio() == 4
+    assert AnalysisDB(ruta).rellenar_el_anio() == 0, 'no se vuelve a mirar'
+    temas = _todo(bd, orden='anio', dir='desc')
+    assert [t['year'] for t in temas] == ['2019', '2001', '1985', None]
+
+
+def test_save_track_escribe_el_anio(bd):
+    from database import AnalysisDB
+    ruta = bd.execute("PRAGMA database_list").fetchone()[2]
+    AnalysisDB(ruta).save_track({
+        'id': 'n1', 'filename': 'n.mp3', 'duration': 200.0, 'bpm': 128.0,
+        'energy_dj': 5, 'genre': 'Techno', 'track_type': 'peak_time',
+        'year': '1999'})
+    assert bd.execute("SELECT year FROM tracks WHERE id = 'n1'").fetchone()[0] == '1999'
+
+
+def test_la_foto_no_repite_ni_pierde_aunque_render_guarde_mientras(bd):
+    """Hasta el 2026-12-04 cada página era un OFFSET sobre la tabla viva: un
+    análisis nuevo repetía el último de la página anterior, y volver a guardar
+    un tema (`INSERT OR REPLACE` le cambia el `rowid`) lo repetía y se comía
+    otro."""
+    bd.execute("DELETE FROM tracks")
+    for i in range(20):
+        _ins(bd, i, genre='Techno')
+    bd.commit()
+    p0 = catalogo.pagina_del_catalogo(bd, orden='genero', dir='asc', por_pagina=5)
+    vistos = [t['fingerprint'] for t in p0['temas']]
+    _ins(bd, 99, genre='Techno', analyzed_at='2026-12-04')  # entra uno nuevo
+    _ins(bd, 0, genre='Techno')                              # se re-guarda uno
+    bd.commit()
+    pag = 1
+    while True:
+        p = catalogo.pagina_del_catalogo(bd, orden='genero', dir='asc', por_pagina=5,
+                                         pagina=pag, foto=p0['foto'])
+        vistos += [t['fingerprint'] for t in p['temas']]
+        if not p['hay_mas']:
+            break
+        pag += 1
+    assert sorted(vistos) == sorted(f'x{i}' for i in range(20)), 'ni repetidos ni perdidos'
+    # Sin foto (o con otro orden) se hace una nueva, con lo de ahora.
+    assert catalogo.pagina_del_catalogo(bd, orden='genero', dir='asc')['total'] == 21
+
+
+def test_leer_ordenes_no_repite_columnas_ni_admite_otras():
+    assert catalogo.leer_ordenes('genero', 'asc', 'tonalidad:desc,genero:desc,x:asc,bpm') == [
+        ('genero', 'asc'), ('tonalidad', 'desc'), ('bpm', 'asc')]
+    assert catalogo.leer_ordenes('nada', 'asc') == [('fecha', 'desc')]

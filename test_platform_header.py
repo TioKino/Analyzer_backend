@@ -165,7 +165,7 @@ def test_save_track_escribe_la_columna():
     # Las dos mitades: la columna en el INSERT y el valor en la tupla. Con una
     # sola, sqlite se queja de numero de parametros… o peor, mete el valor en
     # la columna de al lado.
-    assert 'analysis_version, isrc, platform)' in src
+    assert 'analysis_version, isrc, platform, year)' in src
     assert "track_data.get('platform')," in src
     assert 'ALTER TABLE tracks ADD COLUMN platform TEXT' in src
 
