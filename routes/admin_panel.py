@@ -1911,6 +1911,16 @@ def _escuchar_segun_el_movil(dias: int = 30):
                      Shazam solo dio con el audio a otra velocidad, o sea
                      temas pinchados con el pitch movido que sin esto serian
                      «no lo conoce»
+      cancelados     las pulsaciones canceladas segun lo que oyo el micro
+                     (desde el 2026-12-07, `sonido` de `listen_result`):
+                     {n, con_sonido, sin_sonido, sin_dato, con_aviso, ms}.
+                     Muchas `sin_sonido` = no habia musica cerca (lo arregla
+                     explicar); muchas `con_sonido` = sonaba y tardo demasiado
+                     (lo arregla ser mas rapido)
+      nuevos         lo mismo que `por_desenlace` pero solo de quien no habia
+                     identificado nada en ese aparato (`nuevo`, desde el
+                     2026-12-07): {pulsaciones, aparatos, por_desenlace}.
+                     Es la primera experiencia, la que decide si vuelve
       shazam_senal   como caso Shazam (desde el 2026-10-01, iOS):
                      {aciertos, equivocados}, cada uno {n, skew_abs_p50,
                      skew_abs_p90, offset_s_p50, varios_candidatos}, de
@@ -1947,6 +1957,10 @@ def _escuchar_segun_el_movil(dias: int = 30):
     modo_set = {'sets': 0, 'aparatos': set(), 'minutos': 0.0, 'temas': 0,
                 'por_motivo': {}, 'errores': 0}
     senal = {'aciertos': [], 'equivocados': []}
+    cancelados = {'n': 0, 'con_sonido': 0, 'sin_sonido': 0, 'sin_dato': 0,
+                  'con_aviso': 0}
+    ms_cancelado = []
+    nuevos = {'pulsaciones': 0, 'aparatos': set(), 'por_desenlace': {}}
 
     def _senal_de(p):
         """(|skew|, offset, candidatos) de un evento con la senal de
@@ -1997,6 +2011,23 @@ def _escuchar_segun_el_movil(dias: int = 30):
                 ent = str(p.get('entrada') or 'sin_dato')[:16]
                 por_entrada[ent] = por_entrada.get(ent, 0) + 1
                 pv['por_desenlace'][o] = pv['por_desenlace'].get(o, 0) + 1
+                if o == 'cancelado':
+                    cancelados['n'] += 1
+                    son = p.get('sonido')
+                    clave = ('con_sonido' if son is True else
+                             'sin_sonido' if son is False else 'sin_dato')
+                    cancelados[clave] += 1
+                    if p.get('aviso_silencio') is True:
+                        cancelados['con_aviso'] += 1
+                    ms = _num(p.get('ms'))
+                    if ms is not None:
+                        ms_cancelado.append(ms)
+                if p.get('nuevo') is True:
+                    nuevos['pulsaciones'] += 1
+                    if dev:
+                        nuevos['aparatos'].add(dev)
+                    nuevos['por_desenlace'][o] = (
+                        nuevos['por_desenlace'].get(o, 0) + 1)
                 if o == 'found':
                     ms = _num(p.get('ms'))
                     if ms is not None:
@@ -2091,6 +2122,10 @@ def _escuchar_segun_el_movil(dias: int = 30):
         'equivocadas': equivocadas,
         'precision': _precision(por_desenlace, equivocadas),
         'shazam_senal': {k: _resumen_senal(v) for k, v in senal.items()},
+        'cancelados': {**cancelados, 'ms': _reparto(ms_cancelado)},
+        'nuevos': {'pulsaciones': nuevos['pulsaciones'],
+                   'aparatos': len(nuevos['aparatos']),
+                   'por_desenlace': nuevos['por_desenlace']},
         'enlaces': enlaces,
         'pendientes': pendientes,
         'pendientes_resueltas_por': pendientes_resueltas_por,
