@@ -1,0 +1,228 @@
+"""Pro se decide en el SERVIDOR y por CUENTA (2026-12-07, `pro.py`).
+
+Hasta hoy `/recognize` se creía el `is_pro` de la app, y no había ningún sitio
+donde apuntar quién ha pagado. Pro Fundador (39 €, una vez) se compra en una
+tienda y tiene que valer en todos los aparatos de esa cuenta.
+
+    pytest -q test_pro_por_cuenta.py
+"""
+
+import os
+import tempfile
+import uuid
+
+import pytest
+from fastapi.testclient import TestClient
+
+_AUTH = "Bearer secreto-de-prueba"
+
+
+@pytest.fixture(scope="module")
+def client():
+    os.environ.setdefault("SYNC_DB_PATH", tempfile.mktemp(suffix=".db"))
+    os.environ.setdefault("DATABASE_PATH", tempfile.mktemp(suffix=".db"))
+    os.environ.pop("RENDER", None)
+    import main
+    import sync_endpoints
+
+    sync_endpoints.SYNC_AUTH_SECRET = ""  # dev mode: sin firma
+    return TestClient(main.app)
+
+
+@pytest.fixture(autouse=True)
+def _entorno(monkeypatch):
+    monkeypatch.setenv("REVENUECAT_WEBHOOK_AUTH", _AUTH)
+    monkeypatch.delenv("PRO_DECIDE_EL_SERVIDOR", raising=False)
+    monkeypatch.delenv("PRO_ACEPTA_SANDBOX", raising=False)
+    monkeypatch.delenv("ADMIN_SECRET", raising=False)
+    monkeypatch.delenv("ADMIN_TOKEN", raising=False)
+
+
+def _uid(tag):
+    return f"{tag}-{uuid.uuid4().hex[:12]}"
+
+
+def _registrar(client, device, tipo="windows"):
+    r = client.post("/sync/register", json={"device_id": device,
+                                            "device_type": tipo})
+    assert r.status_code == 200, r.text
+    return r.json()["user_id"], r.json()["device_token"]
+
+
+def _vincular(client, de, a):
+    code = client.post("/sync/link/generate",
+                       json={"device_id": de}).json()["code"]
+    r = client.post("/sync/link/join", json={"device_id": a, "code": code,
+                                             "device_type": "mobile"})
+    assert r.status_code == 200, r.text
+    return r.json()["user_id"]
+
+
+def _aviso(client, tipo, cuenta, **extra):
+    evento = {"id": uuid.uuid4().hex, "type": tipo, "app_user_id": cuenta,
+              "original_app_user_id": cuenta, "aliases": [cuenta],
+              "product_id": "fundador", "entitlement_ids": ["pro"],
+              "store": "APP_STORE", "environment": "PRODUCTION",
+              "transaction_id": "t1", "original_transaction_id": f"o-{cuenta}",
+              "purchased_at_ms": 1765000000000, "expiration_at_ms": None}
+    evento.update(extra)
+    r = client.post("/pro/revenuecat", json={"api_version": "1.0",
+                                             "event": evento},
+                    headers={"Authorization": _AUTH})
+    assert r.status_code == 200, r.text
+    return r.json()["resultado"]
+
+
+def _es_pro(device):
+    import pro
+    return pro.es_pro(device)
+
+
+def test_el_webhook_pide_su_cabecera(client, monkeypatch):
+    r = client.post("/pro/revenuecat", json={"event": {"type": "TEST"}},
+                    headers={"Authorization": "otra"})
+    assert r.status_code == 401
+    monkeypatch.delenv("REVENUECAT_WEBHOOK_AUTH")
+    r = client.post("/pro/revenuecat", json={"event": {"type": "TEST"}},
+                    headers={"Authorization": _AUTH})
+    assert r.status_code == 503, "sin configurar no acepta nada"
+
+
+def test_comprar_en_un_aparato_vale_en_toda_la_cuenta(client):
+    pc, movil = _uid("pc"), _uid("movil")
+    _registrar(client, pc)
+    _registrar(client, movil, "ios")
+    cuenta = _vincular(client, pc, movil)
+    assert not _es_pro(pc)
+
+    assert _aviso(client, "NON_RENEWING_PURCHASE", cuenta) == "concedido"
+    assert _es_pro(pc) and _es_pro(movil)
+    assert not _es_pro(_uid("nadie"))
+
+
+def test_un_aviso_repetido_no_hace_nada_dos_veces(client):
+    pc = _uid("pc")
+    cuenta, _ = _registrar(client, pc)
+    evento_id = uuid.uuid4().hex
+    assert _aviso(client, "NON_RENEWING_PURCHASE", cuenta,
+                  id=evento_id) == "concedido"
+    assert _aviso(client, "CANCELLATION", cuenta, id=evento_id,
+                  cancel_reason="CUSTOMER_SUPPORT") == "repetido"
+    assert _es_pro(pc)
+
+
+def test_una_devolucion_lo_quita_y_no_renovar_no(client):
+    pc = _uid("pc")
+    cuenta, _ = _registrar(client, pc)
+    _aviso(client, "INITIAL_PURCHASE", cuenta)
+    assert _aviso(client, "CANCELLATION", cuenta,
+                  cancel_reason="UNSUBSCRIBE") == "no_renovara"
+    assert _es_pro(pc), "«no renovará» sigue siendo Pro hasta que caduque"
+    assert _aviso(client, "CANCELLATION", cuenta,
+                  cancel_reason="CUSTOMER_SUPPORT").startswith("devuelto")
+    assert not _es_pro(pc)
+
+
+def test_una_suscripcion_caducada_no_es_pro(client):
+    pc = _uid("pc")
+    cuenta, _ = _registrar(client, pc)
+    _aviso(client, "INITIAL_PURCHASE", cuenta, expiration_at_ms=4102444800000)
+    assert _es_pro(pc)
+    _aviso(client, "EXPIRATION", cuenta, expiration_at_ms=1700000000000)
+    assert not _es_pro(pc)
+
+
+def test_restaurar_compras_en_otra_cuenta_la_traspasa(client):
+    vieja, nueva = _uid("pc"), _uid("pc")
+    c_vieja, _ = _registrar(client, vieja)
+    c_nueva, _ = _registrar(client, nueva)
+    _aviso(client, "NON_RENEWING_PURCHASE", c_vieja)
+    assert _aviso(client, "TRANSFER", c_vieja, transferred_from=[c_vieja],
+                  transferred_to=[c_nueva]) == "traspaso:1"
+    assert _es_pro(nueva) and not _es_pro(vieja)
+
+
+def test_sandbox_otro_derecho_y_anonimos_no_dan_pro(client, monkeypatch):
+    pc = _uid("pc")
+    cuenta, _ = _registrar(client, pc)
+    assert _aviso(client, "INITIAL_PURCHASE", cuenta,
+                  environment="SANDBOX") == "sandbox_ignorado"
+    assert _aviso(client, "INITIAL_PURCHASE", cuenta,
+                  entitlement_ids=["otra_cosa"]) == "otro_derecho"
+    anon = "$RCAnonymousID:abc"
+    assert _aviso(client, "INITIAL_PURCHASE", anon, aliases=[anon],
+                  original_app_user_id=anon) == "sin_cuenta"
+    assert not _es_pro(pc)
+    monkeypatch.setenv("PRO_ACEPTA_SANDBOX", "1")
+    assert _aviso(client, "INITIAL_PURCHASE", cuenta,
+                  environment="SANDBOX") == "concedido"
+    assert _es_pro(pc)
+
+
+def test_el_estado_pide_el_token_del_aparato(client):
+    pc = _uid("pc")
+    cuenta, token = _registrar(client, pc)
+    r = client.post("/pro/estado", json={"device_id": pc})
+    assert r.status_code == 401
+    r = client.post("/pro/estado", json={"device_id": pc},
+                    headers={"X-Device-Token": token})
+    assert r.status_code == 200 and r.json()["pro"] is False
+    assert r.json()["cuenta"] == cuenta
+    _aviso(client, "NON_RENEWING_PURCHASE", cuenta)
+    r = client.post("/pro/estado", json={"device_id": pc},
+                    headers={"X-Device-Token": token})
+    assert r.json()["pro"] is True
+    assert r.json()["compra"]["caduca"] is None, "Fundador es de por vida"
+
+
+def test_escuchar_se_cree_a_la_app_hasta_que_se_enciende(client, monkeypatch):
+    import pro
+    pc = _uid("pc")
+    _registrar(client, pc)
+    assert pro.es_pro_para_escuchar(pc, True) is True, (
+        "apagado: como hasta hoy, todas las apps dicen true")
+    monkeypatch.setenv("PRO_DECIDE_EL_SERVIDOR", "1")
+    assert pro.es_pro_para_escuchar(pc, True) is False
+    r = client.post("/admin/pro/conceder", json={"device_id": pc,
+                                                 "nota": "probador"})
+    assert r.status_code == 200, r.text
+    assert pro.es_pro_para_escuchar(pc, False) is True
+
+
+def test_el_cupo_de_portadas_de_pro(client, monkeypatch):
+    import main
+    pc = _uid("pc")
+    _registrar(client, pc)
+    monkeypatch.setattr(main, "PORTADA_AUDD_DIA", 10)
+    monkeypatch.setattr(main, "PORTADA_AUDD_DIA_PRO", 50)
+    monkeypatch.setattr(main.db, "llamadas_de_portada_hoy", lambda _d: 20)
+    lleno = main._cupo_de_portadas_agotado(pc, "portada")
+    assert lleno and lleno["cap"] == 10 and lleno["is_pro"] is False
+    compra = client.post("/admin/pro/conceder",
+                         json={"device_id": pc}).json()["compra_id"]
+    assert main._cupo_de_portadas_agotado(pc, "portada") is None
+    client.post("/admin/pro/retirar", json={"compra_id": compra})
+    assert main._cupo_de_portadas_agotado(pc, "portada")["cap"] == 10
+
+
+def test_vincular_se_lleva_el_pro_de_la_cuenta_abandonada(client):
+    movil, pc = _uid("movil"), _uid("pc")
+    c_movil, _ = _registrar(client, movil, "ios")
+    _registrar(client, pc)
+    _aviso(client, "NON_RENEWING_PURCHASE", c_movil)
+    _vincular(client, pc, movil)  # el móvil se va a la cuenta del pc
+    assert _es_pro(movil) and _es_pro(pc)
+    # Y un aviso posterior de la tienda (con el id de la compra) la encuentra.
+    _aviso(client, "CANCELLATION", c_movil, cancel_reason="CUSTOMER_SUPPORT")
+    assert not _es_pro(pc)
+
+
+def test_el_panel_las_cuenta(client):
+    pc = _uid("pc")
+    client.post("/sync/register", json={"device_id": pc,
+                                        "device_type": "windows"})
+    antes = client.get("/admin/pro").json()["cuentas_pro"]
+    client.post("/admin/pro/conceder", json={"device_id": pc, "dias": 30})
+    r = client.get("/admin/pro").json()
+    assert r["cuentas_pro"] == antes + 1
+    assert r["por_tienda"].get("manual", 0) >= 1

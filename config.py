@@ -75,7 +75,8 @@ AUDD_MAX_DURATION: float = float(os.getenv('AUDD_MAX_DURATION', '720'))
 # (`count_recognition_sessions_today`); las filas sin `sesion` (clientes
 # viejos, escritorio) siguen contando una a una.
 # El coste real se mide aparte (source='recognize', una fila por llamada).
-# Cuando el paywall este activo, el cliente manda is_pro.
+# Quién es Pro lo decide el servidor (`pro.py`) cuando PRO_DECIDE_EL_SERVIDOR
+# está encendido; apagado, vale el is_pro que manda la app (todas: true).
 RECOGNIZE_FREE_DAILY_CAP: int = int(os.getenv('RECOGNIZE_FREE_DAILY_CAP', '30'))
 RECOGNIZE_PRO_DAILY_CAP: int = int(os.getenv('RECOGNIZE_PRO_DAILY_CAP', '500'))
 
@@ -86,6 +87,9 @@ RECOGNIZE_PRO_DAILY_CAP: int = int(os.getenv('RECOGNIZE_PRO_DAILY_CAP', '500'))
 # para que cuente ya en las versiones publicadas; la app (2.11.1) se da el
 # mismo número y no sube el fichero de balde.
 PORTADA_AUDD_DIA: int = int(os.getenv('PORTADA_AUDD_DIA', '10'))
+# El mismo cupo para una cuenta con Pro (`pro.py`, 2026-12-07: Pro Fundador).
+# Lo decide el servidor siempre, no la app.
+PORTADA_AUDD_DIA_PRO: int = int(os.getenv('PORTADA_AUDD_DIA_PRO', '50'))
 
 
 # ==================== BASE DE DATOS ====================

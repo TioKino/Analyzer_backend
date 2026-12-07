@@ -95,6 +95,8 @@ RUTAS_PUBLICAS = {
     "POST /identify",
     "GET /library/all",
     "POST /preview/upload/{track_id}",
+    "POST /pro/estado",  # Pro por cuenta (pro.py): X-Device-Token
+    "POST /pro/revenuecat",  # el webhook de RevenueCat: su Authorization
     "GET /preview/{track_id}",
     "POST /previews/check",
     "POST /puesta-al-dia/analizar",

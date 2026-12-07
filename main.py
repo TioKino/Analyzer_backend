@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, File, UploadFile, HTTPException, Query, Request, Depends, Form, BackgroundTasks
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import sync_endpoints as _sync_endpoints
+import pro as _pro
 from sync_endpoints import (sync_router, admin_sync_router, cuentas_de_dispositivos,
                             aparatos_de_la_misma_cuenta, aparatos_borrados,
                             dispositivo_del_token, tipo_de_aparato)
@@ -155,6 +156,7 @@ from config import (
     RECOGNIZE_FREE_DAILY_CAP,
     RECOGNIZE_PRO_DAILY_CAP,
     PORTADA_AUDD_DIA,
+    PORTADA_AUDD_DIA_PRO,
     DISCOGS_TOKEN,
     print_config,
     BASE_URL,
@@ -731,6 +733,9 @@ app.include_router(sync_router)
 # concluye que el problema es otro.
 app.include_router(admin_sync_router)
 app.include_router(admin_panel_router)
+# Quién tiene Pro, por cuenta (`pro.py`, 2026-12-07).
+app.include_router(_pro.pro_router)
+app.include_router(_pro.admin_pro_router)
 
 # CORS: en DEBUG permitimos los origins tipicos de dev local (Flutter web,
 # desktop con file://, localhost). "*" + allow_credentials es invalido por
@@ -4957,6 +4962,8 @@ def _cupo_de_escuchar_agotado(device_id: Optional[str], is_pro: bool,
     lo que cuesta cada una."""
     if not device_id:
         return None
+    # El `is_pro` de la app solo vale con PRO_DECIDE_EL_SERVIDOR apagado.
+    is_pro = _pro.es_pro_para_escuchar(device_id, is_pro)
     recognize_cap = RECOGNIZE_PRO_DAILY_CAP if is_pro else RECOGNIZE_FREE_DAILY_CAP
     try:
         used_today = db.count_recognition_sessions_today(device_id)
@@ -4999,13 +5006,18 @@ def _cupo_de_portadas_agotado(device_id: Optional[str],
         return None
     if usadas < PORTADA_AUDD_DIA:
         return None
+    # Pasado el cupo gratis, se mira si es Pro (no antes: es una consulta más).
+    es_pro = _pro.es_pro(device_id)
+    cupo = PORTADA_AUDD_DIA_PRO if es_pro else PORTADA_AUDD_DIA
+    if usadas < cupo:
+        return None
     logger.info(f"[Recognize] cupo de portadas lleno device={device_id[:8]} "
-                f"usadas={usadas} cupo={PORTADA_AUDD_DIA}")
+                f"usadas={usadas} cupo={cupo}")
     return {
         "status": "cap_reached",
         "origen": "portada",
-        "is_pro": True,
-        "cap": PORTADA_AUDD_DIA,
+        "is_pro": es_pro,
+        "cap": cupo,
         "used": usadas,
         "message": "Cupo diario de portadas lleno. Mañana sigue.",
     }

@@ -516,6 +516,11 @@ def _init_tables(conn: sqlite3.Connection):
     _migrate_add_user_id(conn)
     _migrate_detecciones_borradas(conn)
 
+    # Quién tiene Pro, por cuenta (`pro.py`, 2026-12-07). Import aquí dentro:
+    # `pro` importa este módulo.
+    from pro import init_tables as _tablas_de_pro
+    _tablas_de_pro(conn)
+
     conn.commit()
 
 
@@ -991,6 +996,14 @@ def _migrate_abandoned_account(conn: sqlite3.Connection, old_user: str, new_user
             )
         except sqlite3.OperationalError:
             pass  # la tabla puede no existir en BDs viejas
+    # El Pro de la cuenta abandonada va con el aparato: es la misma persona
+    # (tecleó el código del otro). `app_user_id` se queda: es con el que se
+    # compró, y por él llegan los avisos de la tienda.
+    try:
+        conn.execute("UPDATE pro_compras SET user_id = ? WHERE user_id = ?",
+                     (new_user, old_user))
+    except sqlite3.OperationalError:
+        pass
     try:
         conn.execute("DELETE FROM users WHERE user_id = ?", (old_user,))
     except sqlite3.OperationalError:
@@ -1997,6 +2010,11 @@ def _borrar_la_cuenta(user_id: str, aparatos: List[str],
                     f"OR device_id IN ({marcas})", [user_id, *aparatos]).rowcount
             n["link_codes"] = conn.execute(
                 "DELETE FROM link_codes WHERE user_id = ?", (user_id,)).rowcount
+            # Las compras de Pro: la tienda las sigue teniendo, y «Restaurar
+            # compras» las devuelve a la cuenta nueva (aviso TRANSFER).
+            n["pro_compras"] = conn.execute(
+                "DELETE FROM pro_compras WHERE user_id = ? OR app_user_id = ?",
+                (user_id, user_id)).rowcount
             n["user_devices"] = conn.execute(
                 f"DELETE FROM user_devices WHERE user_id = ? "
                 f"OR device_id IN ({marcas})", [user_id, *aparatos]).rowcount
