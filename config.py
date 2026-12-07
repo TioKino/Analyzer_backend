@@ -79,6 +79,14 @@ AUDD_MAX_DURATION: float = float(os.getenv('AUDD_MAX_DURATION', '720'))
 RECOGNIZE_FREE_DAILY_CAP: int = int(os.getenv('RECOGNIZE_FREE_DAILY_CAP', '30'))
 RECOGNIZE_PRO_DAILY_CAP: int = int(os.getenv('RECOGNIZE_PRO_DAILY_CAP', '500'))
 
+# Llamadas a AudD por aparato y día del backfill de PORTADAS del escritorio
+# (`/recognize` con origen=portada), desde el 2026-12-07. En la lectura 65 eran
+# 1.036 de las 1.152 llamadas de `recognize` en 30 días, y 367 «no lo conoce»:
+# en Windows no hay Shazam delante y el cliente se daba 40 al día. Va en Render
+# para que cuente ya en las versiones publicadas; la app (2.11.1) se da el
+# mismo número y no sube el fichero de balde.
+PORTADA_AUDD_DIA: int = int(os.getenv('PORTADA_AUDD_DIA', '10'))
+
 
 # ==================== BASE DE DATOS ====================
 

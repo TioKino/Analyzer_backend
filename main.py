@@ -154,6 +154,7 @@ from config import (
     AUDD_MAX_DURATION,
     RECOGNIZE_FREE_DAILY_CAP,
     RECOGNIZE_PRO_DAILY_CAP,
+    PORTADA_AUDD_DIA,
     DISCOGS_TOKEN,
     print_config,
     BASE_URL,
@@ -4983,6 +4984,33 @@ def _cupo_de_escuchar_agotado(device_id: Optional[str], is_pro: bool,
     }
 
 
+def _cupo_de_portadas_agotado(device_id: Optional[str],
+                              origen: Optional[str]) -> Optional[dict]:
+    """La respuesta `cap_reached` si este aparato ya gastó hoy sus
+    `PORTADA_AUDD_DIA` llamadas a AudD buscando portadas, o None. Cuenta
+    LLAMADAS (lo que cuesta), no peticiones. Solo el backfill de portadas
+    (origen=portada): ni Escuchar ni el «Identificar» de Editar, que los pide
+    el DJ. Sin device_id no se capa (el rate-limit por IP lo cubre)."""
+    if origen != 'portada' or not device_id:
+        return None
+    try:
+        usadas = db.llamadas_de_portada_hoy(device_id)
+    except Exception:  # noqa: BLE001 - contar nunca tumba la petición
+        return None
+    if usadas < PORTADA_AUDD_DIA:
+        return None
+    logger.info(f"[Recognize] cupo de portadas lleno device={device_id[:8]} "
+                f"usadas={usadas} cupo={PORTADA_AUDD_DIA}")
+    return {
+        "status": "cap_reached",
+        "origen": "portada",
+        "is_pro": True,
+        "cap": PORTADA_AUDD_DIA,
+        "used": usadas,
+        "message": "Cupo diario de portadas lleno. Mañana sigue.",
+    }
+
+
 class AciertoDeShazam(BaseModel):
     """Lo que ShazamKit encontro en el movil (`SHMediaItem`). Texto del
     cliente: se acota antes de guardarlo."""
@@ -5206,6 +5234,9 @@ async def recognize_audio(
 
     # Cap por dispositivo/dia ANTES de gastar AudD/CPU. Sin device_id no capamos.
     cupo = _cupo_de_escuchar_agotado(device_id, is_pro, sesion, origen)
+    if cupo:
+        return cupo
+    cupo = await run_in_threadpool(_cupo_de_portadas_agotado, device_id, origen)
     if cupo:
         return cupo
 

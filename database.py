@@ -5802,6 +5802,24 @@ class AnalysisDB:
         finally:
             conn.close()
 
+    def llamadas_de_portada_hoy(self, device_id: str) -> int:
+        """Llamadas a AudD del backfill de portadas (/recognize con
+        origen=portada) hechas HOY (UTC) por este aparato. Base de
+        `PORTADA_AUDD_DIA`. Entra por `idx_audd_src_dev`."""
+        if not device_id:
+            return 0
+        conn = self._open_conn()
+        try:
+            fila = conn.execute(
+                "SELECT COUNT(*) FROM audd_call_log "
+                "WHERE source = 'recognize' AND device_id = ? "
+                "AND called_at >= ? AND origen = 'portada'",
+                (device_id, self._utc_today_start()),
+            ).fetchone()
+            return int(fila[0] or 0)
+        finally:
+            conn.close()
+
     def sesion_contada_hoy(self, device_id: str, sesion: Optional[str]) -> bool:
         """¿Esta pulsacion ya se conto hoy? El reintento de una pulsacion que
         ya entro en el cupo no puede quedarse fuera por ese mismo cupo."""
