@@ -22,7 +22,9 @@ Lo apuntan tres puertas:
   devolución hecha fuera). `X-Admin-Secret`.
 
 Y una la lee: `POST /pro/estado`, con el `X-Device-Token` del aparato; la
-usa la app, sobre todo en Windows, donde el SDK de RevenueCat no llega.
+usa la app, sobre todo en Windows, donde el SDK de RevenueCat no llega. Dice
+también si Fundador está a la venta (`PRO_A_LA_VENTA`) y el enlace de compra
+web para los aparatos sin tienda (`PRO_ENLACE_WEB`, con `{cuenta}`).
 
 **`PRO_DECIDE_EL_SERVIDOR`** (apagado por defecto) decide si el cupo de
 Escuchar mira esto o lo que dice la app. Apagado es como hasta hoy: todos con
@@ -40,6 +42,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 import sync_endpoints
@@ -274,10 +277,75 @@ async def pro_revenuecat(request: Request):
         assert isinstance(evento, dict)
     except Exception:  # noqa: BLE001
         raise HTTPException(400, "cuerpo sin event")
-    resultado = aplicar_evento(sync_endpoints._get_conn(), evento)
+    conn = sync_endpoints._get_conn()
+    resultado = aplicar_evento(conn, evento)
+    if resultado == "traspaso:0":
+        # «Restaurar compras» en una cuenta cuya compra ya no está aquí
+        # (la borró «Borrar mis datos de la nube»): la pide a RevenueCat.
+        hacia = _cuenta_de(conn, list(evento.get("transferred_to") or []))
+        if hacia:
+            sub = await run_in_threadpool(_pedir_a_revenuecat, hacia)
+            resultado += ":" + rehacer_desde_revenuecat(conn, hacia, sub)
     logger.info(f"[Pro] aviso {evento.get('type')} "
                 f"({evento.get('store')}): {resultado}")
     return {"ok": True, "resultado": resultado}
+
+
+def _pedir_a_revenuecat(cuenta: str) -> Optional[Dict]:
+    """`GET /v1/subscribers/{cuenta}` con la clave SECRETA
+    (`REVENUECAT_API_KEY`). `None` sin clave o si no contesta."""
+    clave = os.getenv("REVENUECAT_API_KEY", "")
+    if not clave:
+        return None
+    import requests
+    from urllib.parse import quote
+    try:
+        r = requests.get(
+            f"https://api.revenuecat.com/v1/subscribers/{quote(cuenta, safe='')}",
+            headers={"Authorization": f"Bearer {clave}"}, timeout=15)
+        if r.status_code != 200:
+            logger.warning(f"[Pro] RevenueCat contestó {r.status_code}")
+            return None
+        return r.json().get("subscriber") or {}
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[Pro] RevenueCat no contesta: {e}")
+        return None
+
+
+def rehacer_desde_revenuecat(conn: sqlite3.Connection, cuenta: str,
+                             sub: Optional[Dict]) -> str:
+    """Apunta la compra de `cuenta` según RevenueCat, si tiene el derecho
+    activo. Es lo único que devuelve Pro a quien borró sus datos de la nube y
+    restauró compras: el traspaso no encuentra filas que mudar. `sub` es lo
+    que contestó `_pedir_a_revenuecat` (fuera del event loop)."""
+    if sub is None:
+        return "sin_revenuecat"
+    derecho = (sub.get("entitlements") or {}).get(_entitlement())
+    if not derecho:
+        return "sin_derecho"
+    caduca = derecho.get("expires_date")
+    if caduca and caduca < _ahora():
+        return "caducado"
+    producto = derecho.get("product_identifier")
+    compras = (sub.get("non_subscriptions") or {}).get(producto) or []
+    compra = compras[-1] if compras else {}
+    compra_id = str(compra.get("store_transaction_id") or compra.get("id")
+                    or f"rc:{cuenta}:{producto}")
+    ahora = _ahora()
+    conn.execute(
+        "INSERT INTO pro_compras (compra_id, user_id, app_user_id, producto,"
+        " tienda, entorno, comprada_at, caduca_at, revocada_at, nota,"
+        " actualizada_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?) "
+        "ON CONFLICT(compra_id) DO UPDATE SET user_id = excluded.user_id,"
+        " app_user_id = excluded.app_user_id, revocada_at = NULL,"
+        " actualizada_at = excluded.actualizada_at",
+        (compra_id, cuenta, cuenta, producto,
+         str(compra.get("store") or "").upper() or None,
+         "SANDBOX" if compra.get("is_sandbox") else "PRODUCTION",
+         derecho.get("purchase_date") or ahora, caduca,
+         "rehecha desde RevenueCat", ahora))
+    conn.commit()
+    return "rehecha"
 
 
 class EstadoPro(BaseModel):
@@ -299,7 +367,27 @@ async def pro_estado(b: EstadoPro, request: Request):
         raise HTTPException(401, "Device token required")
     compra = compra_activa(conn, fila[0])
     return {"cuenta": fila[0], "pro": compra is not None,
-            "decide_el_servidor": decide_el_servidor(), "compra": compra}
+            "decide_el_servidor": decide_el_servidor(), "compra": compra,
+            "a_la_venta": a_la_venta(), "enlace_web": enlace_web(fila[0])}
+
+
+def a_la_venta() -> bool:
+    """`PRO_A_LA_VENTA`: si la app enseña la pantalla de Pro Fundador. Va
+    aparte de `PRO_DECIDE_EL_SERVIDOR` a propósito: primero se pone a la venta
+    (y se comprueba que se puede comprar en cada tienda), después se aplica."""
+    return os.getenv("PRO_A_LA_VENTA", "") in ("1", "true", "yes")
+
+
+def enlace_web(cuenta: str) -> Optional[str]:
+    """Dónde se compra fuera de las tiendas (el EXE de Windows y el DMG, que no
+    tienen tienda): `PRO_ENLACE_WEB`, con `{cuenta}` donde va el id de la
+    cuenta (el `app_user_id` de RevenueCat Web Billing). Sin ella, `None` y la
+    app no ofrece comprar en esos aparatos."""
+    plantilla = os.getenv("PRO_ENLACE_WEB", "").strip()
+    if not plantilla.startswith("https://"):
+        return None
+    from urllib.parse import quote
+    return plantilla.replace("{cuenta}", quote(cuenta, safe=""))
 
 
 async def _admin(request: Request):

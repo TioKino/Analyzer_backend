@@ -36,6 +36,8 @@ def _entorno(monkeypatch):
     monkeypatch.delenv("PRO_ACEPTA_SANDBOX", raising=False)
     monkeypatch.delenv("ADMIN_SECRET", raising=False)
     monkeypatch.delenv("ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("PRO_A_LA_VENTA", raising=False)
+    monkeypatch.delenv("PRO_ENLACE_WEB", raising=False)
 
 
 def _uid(tag):
@@ -226,3 +228,61 @@ def test_el_panel_las_cuenta(client):
     r = client.get("/admin/pro").json()
     assert r["cuentas_pro"] == antes + 1
     assert r["por_tienda"].get("manual", 0) >= 1
+
+
+def test_el_estado_dice_si_esta_a_la_venta_y_donde_comprar_en_la_web(
+        client, monkeypatch):
+    pc = _uid("pc")
+    cuenta, token = _registrar(client, pc)
+    pedir = lambda: client.post("/pro/estado", json={"device_id": pc},
+                                headers={"X-Device-Token": token}).json()
+    r = pedir()
+    assert r["a_la_venta"] is False and r["enlace_web"] is None
+    monkeypatch.setenv("PRO_A_LA_VENTA", "1")
+    monkeypatch.setenv("PRO_ENLACE_WEB", "http://inseguro/{cuenta}")
+    r = pedir()
+    assert r["a_la_venta"] is True
+    assert r["enlace_web"] is None, "solo https"
+    monkeypatch.setenv("PRO_ENLACE_WEB",
+                       "https://pagar.example/fundador?app_user_id={cuenta}")
+    assert pedir()["enlace_web"] == (
+        f"https://pagar.example/fundador?app_user_id={cuenta}")
+
+
+def test_restaurar_tras_borrar_los_datos_lo_pide_a_revenuecat(
+        client, monkeypatch):
+    """«Borrar mis datos de la nube» borra la compra de aquí; «Restaurar
+    compras» en la cuenta nueva llega como un TRANSFER que no muda nada."""
+    import pro
+    vieja, nueva = _uid("pc"), _uid("pc")
+    c_vieja, _ = _registrar(client, vieja)
+    c_nueva, _ = _registrar(client, nueva)
+    pedidas = []
+
+    def revenuecat(cuenta):
+        pedidas.append(cuenta)
+        return {"entitlements": {"pro": {
+                    "expires_date": None, "product_identifier": "fundador",
+                    "purchase_date": "2026-12-08T10:00:00Z"}},
+                "non_subscriptions": {"fundador": [{
+                    "id": "rc1", "store": "app_store",
+                    "store_transaction_id": "o-restaurada",
+                    "is_sandbox": False}]}}
+
+    monkeypatch.setattr(pro, "_pedir_a_revenuecat", revenuecat)
+    r = _aviso(client, "TRANSFER", c_vieja, transferred_from=[c_vieja],
+               transferred_to=[c_nueva])
+    assert r == "traspaso:0:rehecha"
+    assert pedidas == [c_nueva]
+    assert _es_pro(nueva)
+    # Y una devolución posterior (con el id de la tienda) la encuentra.
+    _aviso(client, "CANCELLATION", c_nueva, cancel_reason="CUSTOMER_SUPPORT",
+           original_transaction_id="o-restaurada")
+    assert not _es_pro(nueva)
+
+    monkeypatch.setattr(pro, "_pedir_a_revenuecat", lambda c: None)
+    otra = _uid("pc")
+    c_otra, _ = _registrar(client, otra)
+    assert _aviso(client, "TRANSFER", c_vieja, transferred_from=[c_vieja],
+                  transferred_to=[c_otra]) == "traspaso:0:sin_revenuecat"
+    assert not _es_pro(otra)
