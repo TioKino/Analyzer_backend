@@ -91,6 +91,16 @@ PORTADA_AUDD_DIA: int = int(os.getenv('PORTADA_AUDD_DIA', '10'))
 # Lo decide el servidor siempre, no la app.
 PORTADA_AUDD_DIA_PRO: int = int(os.getenv('PORTADA_AUDD_DIA_PRO', '50'))
 
+# «Limpiar metadata» (`/analyze?force_audd=true`), por CUENTA y día UTC (los
+# aparatos vinculados suman juntos), desde el 2026-12-07. Hasta ese día era el
+# cupo GLOBAL de `AUDD_DAILY_CAP`: un DJ limpiando 2.000 temas se lo comía a
+# todos. Pro lo amplía; con `PRO_DECIDE_EL_SERVIDOR` apagado, todos tienen el
+# de Pro (como Escuchar). El TOTAL es el techo del gasto de «Limpiar» en todo
+# Render; el automático de /analyze sigue con `AUDD_DAILY_CAP`.
+LIMPIAR_AUDD_DIA: int = int(os.getenv('LIMPIAR_AUDD_DIA', '30'))
+LIMPIAR_AUDD_DIA_PRO: int = int(os.getenv('LIMPIAR_AUDD_DIA_PRO', '200'))
+LIMPIAR_AUDD_TOTAL_DIA: int = int(os.getenv('LIMPIAR_AUDD_TOTAL_DIA', '300'))
+
 
 # ==================== BASE DE DATOS ====================
 

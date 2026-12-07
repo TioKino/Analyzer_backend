@@ -157,6 +157,9 @@ from config import (
     RECOGNIZE_PRO_DAILY_CAP,
     PORTADA_AUDD_DIA,
     PORTADA_AUDD_DIA_PRO,
+    LIMPIAR_AUDD_DIA,
+    LIMPIAR_AUDD_DIA_PRO,
+    LIMPIAR_AUDD_TOTAL_DIA,
     DISCOGS_TOKEN,
     print_config,
     BASE_URL,
@@ -1396,6 +1399,10 @@ class AnalysisResult(BaseModel):
     # Valores tal cual los devuelve `should_trigger_audd`: "duracion>720.0s",
     # "daily cap (100/100)", "cooldown (2.1d/7d)"... None = AudD si corrio.
     audd_skipped_reason: Optional[str] = None
+    # El cupo de «Limpiar metadata» de la cuenta (`_cupo_de_limpiar`, desde
+    # el 2026-12-07): {usadas, cupo, pro}. Solo con force_audd. Con `pro`
+    # False y el cupo lleno, la app enseña el aviso de Pro.
+    cupo_de_limpiar: Optional[dict] = None
 
 class CorrectionRequest(BaseModel):
     track_id: str
@@ -1871,6 +1878,44 @@ def _genero_por_identidad(artist: Optional[str], title: Optional[str]) -> Option
     return None
 
 
+def _cupo_de_limpiar(device_id: Optional[str]) -> Optional[dict]:
+    """El cupo de «Limpiar metadata» de la cuenta de este aparato:
+    {usadas, cupo, pro, lleno}. Cuenta las llamadas de HOY de TODOS sus
+    aparatos (vincular no da otro cupo). Pro amplía el cupo; con
+    `PRO_DECIDE_EL_SERVIDOR` apagado, todos tienen el de Pro (como Escuchar).
+    None = no se capa por cuenta: sin aparato, en un motor local (con su token
+    paga el DJ; sin él, los cupos los pone Render) o si contar falla (el techo
+    total, `LIMPIAR_AUDD_TOTAL_DIA`, sigue). Va en el hilo del análisis."""
+    if not device_id or IS_LOCAL_ENGINE:
+        return None
+    try:
+        usadas = db.llamadas_de_limpiar_hoy(aparatos_de_la_misma_cuenta(device_id))
+    except Exception as e:  # noqa: BLE001 - contar nunca tumba el análisis
+        logger.warning(f"[AudD-limpiar] no se pudo contar el cupo: {e}")
+        return None
+    pro = (not _pro.decide_el_servidor()) or _pro.es_pro(device_id)
+    cupo = LIMPIAR_AUDD_DIA_PRO if pro else LIMPIAR_AUDD_DIA
+    lleno = usadas >= cupo
+    if lleno:
+        logger.info(f"[AudD-limpiar] cupo lleno device={device_id[:8]} "
+                    f"usadas={usadas} cupo={cupo} pro={pro}")
+    return {'usadas': usadas, 'cupo': cupo, 'pro': pro, 'lleno': lleno}
+
+
+def _lo_del_cupo_de_limpiar(ident: dict) -> dict:
+    """Lo que dice la respuesta de /analyze del cupo de «Limpiar»: el
+    motivo y el booleano de siempre si se llenó (los clientes publicados solo
+    leen esos), y el cupo entero para el aviso de Pro."""
+    c = ident.get('cupo_de_limpiar')
+    if not c:
+        return {}
+    fuera = {'cupo_de_limpiar': {k: c[k] for k in ('usadas', 'cupo', 'pro')}}
+    if c.get('lleno'):
+        fuera['audd_skipped_reason'] = f"daily cap (cuenta {c['usadas']}/{c['cupo']})"
+        fuera['audd_daily_cap_reached'] = True
+    return fuera
+
+
 def _identidad_y_genero(file_path: str, fingerprint: Optional[str],
                         duration: float, id3_data: dict,
                         original_filename: Optional[str],
@@ -1943,7 +1988,16 @@ def _identidad_y_genero(file_path: str, fingerprint: Optional[str],
     # Beatport iba por aqui y se elimino (WAF de Cloudflare).
     audd_artwork = None  # portada exacta del match AudD (apple_music/deezer/spotify)
     audd_isrc = None  # el ISRC de la grabacion que AudD identifico (`isrc_de_audd`)
-    if con_audd and AUDD_AUTO_ENABLED and hay_audd(AUDD_API_TOKEN) and not ya_se_sabe:
+    # «Limpiar metadata» tiene su cupo POR CUENTA (`_cupo_de_limpiar`) y su
+    # techo total (`LIMPIAR_AUDD_TOTAL_DIA`); el automático, `AUDD_DAILY_CAP`.
+    cupo_de_limpiar = None
+    va_audd = (con_audd and AUDD_AUTO_ENABLED and hay_audd(AUDD_API_TOKEN)
+               and not ya_se_sabe)
+    if va_audd and force_audd:
+        cupo_de_limpiar = _cupo_de_limpiar(device_id)
+        if cupo_de_limpiar and cupo_de_limpiar['lleno']:
+            va_audd = False
+    if va_audd:
         try:
             from audd_helper import (enrich_with_audd_if_needed,
                                      download_artwork_from_audd, isrc_de_audd)
@@ -1957,10 +2011,11 @@ def _identidad_y_genero(file_path: str, fingerprint: Optional[str],
                 db=db,
                 min_duration=AUDD_MIN_DURATION,
                 max_duration=AUDD_MAX_DURATION,
-                daily_cap=AUDD_DAILY_CAP,
+                daily_cap=LIMPIAR_AUDD_TOTAL_DIA if force_audd else AUDD_DAILY_CAP,
                 cooldown_days=AUDD_COOLDOWN_DAYS,
                 force=force_audd,
                 device_id=device_id,
+                origen='limpiar' if force_audd else None,
             )
             if audd_track:
                 audd_isrc = isrc_de_audd(audd_track)
@@ -2001,6 +2056,7 @@ def _identidad_y_genero(file_path: str, fingerprint: Optional[str],
         # El ISRC de la grabación: el de AudD o, si no, el que verificó Shazam
         # (vale aunque el nombre de las etiquetas sea limpio).
         'audd_isrc': audd_isrc or (verificada or {}).get('isrc'),
+        'cupo_de_limpiar': cupo_de_limpiar,
     }
 
 
@@ -2774,6 +2830,7 @@ def analyze_audio(file_path: str, fingerprint: str = None, force_audd: bool = Fa
         beat_interval=beat_interval,
         artwork_embedded=artwork_embedded,
         artwork_url=artwork_url,
+        **_lo_del_cupo_de_limpiar(_ident),
     )
 
 def analyze_audio_chunked(file_path: str, fingerprint: str, duration: float, force_audd: bool = False,
@@ -2965,6 +3022,7 @@ def analyze_audio_chunked(file_path: str, fingerprint: str, duration: float, for
         beat_interval=result['beat_interval'],
         artwork_embedded=artwork_embedded,
         artwork_url=artwork_url,
+        **_lo_del_cupo_de_limpiar(_ident),
     )    
 
 def _is_cached_analysis_valid(analysis_json: dict) -> bool:
@@ -3602,12 +3660,10 @@ async def _analizar(request: Request, file: UploadFile, force: bool,
         # que pudo bloquearlo). La UI lo usa para un mensaje honesto ("límite
         # diario alcanzado, inténtalo mañana") en lugar de "no identificado".
         #
-        # MONETIZACIÓN (paywall futuro): este auto-trigger de AudD durante
-        # /analyze pasará a ser Pro-only. La feature Escuchar (/identify, tipo
-        # Shazam) seguirá siendo GRATIS para todos. Para "AudD ilimitado en
-        # Pro" hay que mover el cap de GLOBAL a per-device_id (hoy
-        # count_audd_calls_today() es global y lo comparten todos). Ver
-        # should_trigger_audd() en audd_helper.py y CLAUDE.md > "AudD: tiers".
+        # El cupo POR CUENTA (`_cupo_de_limpiar`, desde el 2026-12-07) ya lo
+        # puso el análisis (`audd_skipped_reason`, `cupo_de_limpiar`): AudD
+        # no miró el tema, tenga el nombre que tenga. Aquí queda el TECHO
+        # total de «Limpiar» en Render (`LIMPIAR_AUDD_TOTAL_DIA`).
         if force_audd and AUDD_AUTO_ENABLED and hay_audd(AUDD_API_TOKEN):
             try:
                 from audd_helper import is_garbage_metadata, should_trigger_audd
@@ -3624,6 +3680,8 @@ async def _analizar(request: Request, file: UploadFile, force: bool,
                     # estaba bien» y el cliente lo silenciaba para siempre.
                     result.audd_skipped_reason = 'daily cap reached (Render)'
                     result.audd_daily_cap_reached = True
+                elif result.audd_skipped_reason:
+                    pass  # el cupo de la cuenta: ya lo dice el análisis
                 elif is_garbage_metadata(result.artist, result.title) and db is not None:
                     _corrio, _motivo = should_trigger_audd(
                         result.artist,
@@ -3633,7 +3691,7 @@ async def _analizar(request: Request, file: UploadFile, force: bool,
                         db,
                         min_duration=AUDD_MIN_DURATION,
                         max_duration=AUDD_MAX_DURATION,
-                        daily_cap=AUDD_DAILY_CAP,
+                        daily_cap=LIMPIAR_AUDD_TOTAL_DIA,
                         cooldown_days=AUDD_COOLDOWN_DAYS,
                         force=True,
                     )

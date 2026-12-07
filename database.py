@@ -5691,9 +5691,12 @@ class AnalysisDB:
                     (self._utc_today_start(), device_id),
                 )
             else:
+                # Sin las de «Limpiar metadata», que tienen su cupo y su techo
+                # (`llamadas_de_limpiar_total_hoy`, desde el 2026-12-07).
                 c.execute(
                     "SELECT COUNT(*) AS n FROM audd_call_log "
-                    "WHERE called_at >= ? AND (source IS NULL OR source = 'analyze')",
+                    "WHERE called_at >= ? AND (source IS NULL OR source = 'analyze') "
+                    "AND (origen IS NULL OR origen != 'limpiar')",
                     (self._utc_today_start(),),
                 )
             row = c.fetchone()
@@ -5815,6 +5818,41 @@ class AnalysisDB:
                 "WHERE source = 'recognize' AND device_id = ? "
                 "AND called_at >= ? AND origen = 'portada'",
                 (device_id, self._utc_today_start()),
+            ).fetchone()
+            return int(fila[0] or 0)
+        finally:
+            conn.close()
+
+    def llamadas_de_limpiar_total_hoy(self) -> int:
+        """Todas las llamadas de «Limpiar metadata» de HOY (UTC) en este
+        servidor: el techo `LIMPIAR_AUDD_TOTAL_DIA`."""
+        conn = self._open_conn()
+        try:
+            fila = conn.execute(
+                "SELECT COUNT(*) FROM audd_call_log "
+                "WHERE source = 'analyze' AND called_at >= ? "
+                "AND origen = 'limpiar'",
+                (self._utc_today_start(),),
+            ).fetchone()
+            return int(fila[0] or 0)
+        finally:
+            conn.close()
+
+    def llamadas_de_limpiar_hoy(self, device_ids: List[str]) -> int:
+        """Llamadas a AudD de «Limpiar metadata» (/analyze con force_audd,
+        `origen = 'limpiar'`) hechas HOY (UTC) por estos aparatos: los de una
+        cuenta. Base de `LIMPIAR_AUDD_DIA`. Entra por `idx_audd_src_dev`."""
+        ids = [d for d in (device_ids or []) if d]
+        if not ids:
+            return 0
+        conn = self._open_conn()
+        try:
+            marcas = ",".join("?" * len(ids))
+            fila = conn.execute(
+                "SELECT COUNT(*) FROM audd_call_log "
+                f"WHERE source = 'analyze' AND device_id IN ({marcas}) "
+                "AND called_at >= ? AND origen = 'limpiar'",
+                (*ids, self._utc_today_start()),
             ).fetchone()
             return int(fila[0] or 0)
         finally:
