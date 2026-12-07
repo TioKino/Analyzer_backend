@@ -239,7 +239,13 @@ def should_trigger_audd(
 
     if db is not None:
         try:
-            today_count = db.count_audd_calls_today()
+            # «Limpiar metadata» (force) y el automático llevan cuentas
+            # SEPARADAS (2026-12-07): con una sola, una tanda de limpiar
+            # dejaba sin AudD al automático de todos. Un db sin la cuenta de
+            # limpiar (los de los tests) cuenta como antes.
+            contar_limpiar = getattr(db, 'llamadas_de_limpiar_total_hoy', None)
+            today_count = (contar_limpiar() if force and contar_limpiar
+                           else db.count_audd_calls_today())
             if today_count >= daily_cap:
                 return False, f"daily cap ({today_count}/{daily_cap})"
         except Exception as e:
@@ -426,8 +432,12 @@ def enrich_with_audd_if_needed(
     cooldown_days: int = 7,
     force: bool = False,
     device_id: Optional[str] = None,
+    origen: Optional[str] = None,
 ) -> Optional[Dict]:
     """Si el trigger lo permite, llama a AudD y devuelve track_data crudo.
+
+    `origen='limpiar'` marca las de «Limpiar metadata», que tienen su cupo por
+    cuenta (`LIMPIAR_AUDD_DIA`, `llamadas_de_limpiar_hoy`).
 
     Tambien registra cada intento (exito o fallo) en la BD para honrar el
     cooldown y el daily cap.
@@ -470,6 +480,7 @@ def enrich_with_audd_if_needed(
                 title=(track_data or {}).get('title'),
                 source='analyze',
                 device_id=device_id,
+                origen=origen,
             )
         except Exception as e:
             logger.warning(f"[AudD-auto] log_audd_call fallo: {e}")
