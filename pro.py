@@ -24,7 +24,8 @@ Lo apuntan tres puertas:
 Y una la lee: `POST /pro/estado`, con el `X-Device-Token` del aparato; la
 usa la app, sobre todo en Windows, donde el SDK de RevenueCat no llega. Dice
 también si Fundador está a la venta (`PRO_A_LA_VENTA`) y el enlace de compra
-web para los aparatos sin tienda (`PRO_ENLACE_WEB`, con `{cuenta}`).
+web para los aparatos sin tienda (`PRO_ENLACE_WEB`, con `{cuenta}`), y los
+cupos al día sin Pro y con Pro (`cupos`), que la tarjeta de la app enseña.
 
 **`PRO_DECIDE_EL_SERVIDOR`** (apagado por defecto) decide si el cupo de
 Escuchar mira esto o lo que dice la app. Apagado es como hasta hoy: todos con
@@ -368,7 +369,23 @@ async def pro_estado(b: EstadoPro, request: Request):
     compra = compra_activa(conn, fila[0])
     return {"cuenta": fila[0], "pro": compra is not None,
             "decide_el_servidor": decide_el_servidor(), "compra": compra,
-            "a_la_venta": a_la_venta(), "enlace_web": enlace_web(fila[0])}
+            "a_la_venta": a_la_venta(), "enlace_web": enlace_web(fila[0]),
+            "cupos": cupos()}
+
+
+def cupos() -> Dict[str, Dict[str, int]]:
+    """Lo que da Pro, con los números de verdad: los cupos al día sin Pro y con
+    Pro, leídos de las mismas variables que los aplican. La tarjeta de la app
+    los enseña; así un cupo que se cambia en Render no deja la app mintiendo."""
+    import config
+    return {
+        "escuchar": {"gratis": config.RECOGNIZE_FREE_DAILY_CAP,
+                     "pro": config.RECOGNIZE_PRO_DAILY_CAP},
+        "identificar": {"gratis": config.LIMPIAR_AUDD_DIA,
+                        "pro": config.LIMPIAR_AUDD_DIA_PRO},
+        "portadas": {"gratis": config.PORTADA_AUDD_DIA,
+                     "pro": config.PORTADA_AUDD_DIA_PRO},
+    }
 
 
 def a_la_venta() -> bool:
