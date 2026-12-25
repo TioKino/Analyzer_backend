@@ -249,6 +249,24 @@ def test_el_estado_dice_si_esta_a_la_venta_y_donde_comprar_en_la_web(
         f"https://pagar.example/fundador?app_user_id={cuenta}")
 
 
+def test_el_estado_dice_los_cupos_que_da_pro(client):
+    """La tarjeta de la app enseña lo que da Pro con estos números: tienen
+    que ser los mismos que aplican los cupos."""
+    import config
+    pc = _uid("pc")
+    _, token = _registrar(client, pc)
+    c = client.post("/pro/estado", json={"device_id": pc},
+                    headers={"X-Device-Token": token}).json()["cupos"]
+    assert c["escuchar"] == {"gratis": config.RECOGNIZE_FREE_DAILY_CAP,
+                             "pro": config.RECOGNIZE_PRO_DAILY_CAP}
+    assert c["identificar"] == {"gratis": config.LIMPIAR_AUDD_DIA,
+                                "pro": config.LIMPIAR_AUDD_DIA_PRO}
+    assert c["portadas"] == {"gratis": config.PORTADA_AUDD_DIA,
+                             "pro": config.PORTADA_AUDD_DIA_PRO}
+    for v in c.values():
+        assert v["pro"] > v["gratis"]
+
+
 def test_restaurar_tras_borrar_los_datos_lo_pide_a_revenuecat(
         client, monkeypatch):
     """«Borrar mis datos de la nube» borra la compra de aquí; «Restaurar
