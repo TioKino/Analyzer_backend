@@ -80,7 +80,15 @@ jobs:
       # requirements.txt (lo que corre en Render), no lo de los tests.
       # Si una CVE recién publicada lo pone rojo, se sube esa dependencia en
       # un PR aparte; no se apaga el paso.
+      #
+      # Ignorada UNA, mientras no haya versión que la arregle (2026-12-25):
+      # CVE-2026-137940, Pillow 13.0.0, la última publicada. Está en ImageMath
+      # (división de enteros con una TIFF preparada), que el backend no usa, y
+      # Image.open solo abre JPEG, PNG, WebP y GIF (`formats=`). Al salir la
+      # versión arreglada: subir pillow en requirements.txt y quitar el
+      # --ignore-vuln. Lo ata test_las_cves_ignoradas_tienen_motivo.py.
       - name: Auditoría de dependencias
         run: |
           pip install pip-audit
-          pip-audit --progress-spinner off -r requirements.txt
+          pip-audit --progress-spinner off -r requirements.txt \
+            --ignore-vuln CVE-2026-137940
