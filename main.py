@@ -1069,6 +1069,12 @@ if os.environ.get("RENDER") and not IS_LOCAL_ENGINE:
         db=db,
         sin_ver_desde=_sync_endpoints.cuentas_sin_ver_desde,
         caducar=_sync_endpoints.caducar_cuenta,
+        del_sync={
+            "filas con la clave de otra cuenta, arregladas":
+                _sync_endpoints.arreglar_claves_sueltas,
+            "copias de análisis que sobraban, quitadas":
+                _sync_endpoints.soltar_copias_de_analisis,
+        },
     )
 
 # Sembrar `device_first_seen` ANTES de purgar, no despues: la purga borra los

@@ -20,14 +20,12 @@ import hmac as _hmac
 import logging
 import secrets
 import uuid
-import random
-import string
 
-from fastapi import APIRouter, Request, HTTPException, Depends
+from fastapi import APIRouter, Request, HTTPException, Depends, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
-from pydantic import BaseModel
-from typing import Any, Callable, Dict, List, Optional
+from pydantic import BaseModel, Field
+from typing import Any, Callable, Dict, List, NamedTuple, Optional
 from datetime import datetime, timezone, timedelta
 
 # Dias sin que NINGUN compañero suba nada para dejar de llamarlo «al dia» y
@@ -35,8 +33,9 @@ from datetime import datetime, timezone, timedelta
 # o mal —esta app se usa a rafagas, ~6 sesiones al mes— sino el corte que separa
 # dos causas que piden mirar aparatos distintos. Ver el comentario del verdict.
 _DIAS_EMISOR_CALLADO = 3
-import json, hashlib, sqlite3, os, threading
-from validation import is_desktop_platform
+import gzip, json, hashlib, sqlite3, os, threading, time
+import fusion
+from validation import is_desktop_platform, is_mobile_platform
 
 from config import SYNC_AUTH_SECRET, ADMIN_TOKEN
 
@@ -512,6 +511,33 @@ def _init_tables(conn: sqlite3.Connection):
     except sqlite3.OperationalError:
         pass  # Already exists
 
+    # De dónde sale cada bloque de organización (`fusion.py`, 2026-12-25):
+    #   0  de antes de ese día: el último que llegó, sin mirar qué pisaba
+    #   1  lo juntó el servidor con los cambios de dos aparatos. No es el eco
+    #      de nadie: le tiene que llegar también al que lo subió
+    #   2  lo subió un aparato que partía de lo que había
+    try:
+        conn.execute("ALTER TABLE sync_items "
+                     "ADD COLUMN fusion INTEGER NOT NULL DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass  # Already exists
+
+    # Lo que tenía el aparato antes de lo último que se le mandó y no ha
+    # confirmado, en JSON: de un bloque, el bloque; de un tema, su hash;
+    # `null`, nada o no se sabe. Ver `_base_de` y `_no_le_llego`.
+    try:
+        conn.execute("ALTER TABLE device_seen ADD COLUMN antes TEXT")
+    except sqlite3.OperationalError:
+        pass  # Already exists
+
+    # Cuántas descargas seguidas ha pedido sin subir nada después. Ver
+    # `_pide_otra_sin_haber_subido`.
+    try:
+        conn.execute("ALTER TABLE user_devices "
+                     "ADD COLUMN sin_respuesta INTEGER NOT NULL DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass  # Already exists
+
     # Migración: añadir user_id a sync_items si no existe
     _migrate_add_user_id(conn)
     _migrate_detecciones_borradas(conn)
@@ -560,7 +586,14 @@ def _migrate_detecciones_borradas(conn: sqlite3.Connection):
         pass  # la tabla aun no existe
 
 
-# ── Data types compartidos (Memoria Colectiva) ──────────────
+# ── Tipos compartidos entre TODOS los usuarios: retirados ────
+#
+# Lo que un aparato subía con uno de estos tipos lo descargaban todos los
+# aparatos de todas las cuentas, y ninguna versión de la app los sube ni los
+# aplica: solo servían para que cualquiera con la firma (que sale del binario)
+# metiera lo que quisiera en la sincronización de los demás. Desde el
+# 2026-12-25 no se guardan ni se sirven. La memoria colectiva de verdad va por
+# huella, en `/community/*`, con sus topes.
 
 COLLECTIVE_DATA_TYPES = frozenset({
     "cue_memory",
@@ -867,7 +900,7 @@ def _record_join_failure(ip: str) -> None:
 
 
 def _is_collective(data_type: str) -> bool:
-    """Retorna True si este data_type es memoria colectiva (compartido)."""
+    """¿Es uno de los tipos compartidos retirados?"""
     return data_type in COLLECTIVE_DATA_TYPES
 
 
@@ -941,12 +974,100 @@ async def sync_register(req: RegisterRequest):
     return resp
 
 
+def _llevar_a_la_cuenta(conn: sqlite3.Connection, user_id: str, filas,
+                        aparatos: List[str], ya_estaba: bool = False) -> int:
+    """Pasa [filas] (`key, data_type, item_key`) a la cuenta [user_id], cada
+    una con la CLAVE de esa cuenta. Devuelve cuántas.
+
+    Hasta el 2026-12-25 al vincular solo se cambiaba `user_id`, y la clave
+    seguía llevando la cuenta vieja delante (`vieja|cue|all_cues`): la cuenta
+    se quedaba con DOS bloques de cada, el bueno y el del móvil, y como cada
+    aparato se aplica los bloques sustituyendo los suyos, el PC perdía sus
+    cues, favoritos y sesiones por los del móvil recién vinculado (a menudo
+    vacíos). Y un tema así no se podía borrar: el borrado creaba otra fila.
+
+    Un bloque que ya está en la cuenta se junta con el que llega
+    (`fusion.py`). Un tema que ya está se queda como está allí, salvo que
+    estuviera borrado y el que llega sea posterior.
+
+    [ya_estaba]: no es una vinculación de ahora, sino el arreglo de una de
+    antes (`arreglar_claves_sueltas`). Entonces un bloque que otro aparato ya
+    se bajó, o que el suyo ya ha vuelto a subir con la clave buena, no se
+    junta: traería de vuelta lo que hayan quitado desde entonces."""
+    n = 0
+    for key, data_type, item_key in filas:
+        buena = f"{user_id}|{data_type}|{item_key}"
+        if key == buena or _is_collective(data_type):
+            conn.execute("UPDATE sync_items SET user_id = ? WHERE key = ?",
+                         ("__collective__" if _is_collective(data_type)
+                          else user_id, key))
+            continue
+        n += 1
+        columnas = ("SELECT payload, deleted, updated_at, last_device_id, "
+                    "device_type, hash FROM sync_items WHERE key = ?")
+        hay = conn.execute(columnas, (buena,)).fetchone()
+        if hay is None:
+            conn.execute("UPDATE sync_items SET key = ?, user_id = ? "
+                         "WHERE key = ?", (buena, user_id, key))
+        else:
+            llega = conn.execute(columnas, (key,)).fetchone()
+            guardar = None
+            if item_key in fusion.BLOQUES and not llega[1]:
+                if not (ya_estaba and _ya_se_lo_llevaron(
+                        conn, key, buena, llega[3], aparatos)):
+                    guardar = _bloques_de_dos_cuentas(item_key, hay, llega)
+            elif hay[1] and not llega[1] and llega[2] > hay[2]:
+                guardar = (llega[0], llega[5], 0)
+            if guardar:
+                conn.execute(_UPSERT_ITEM, (
+                    buena, data_type, item_key, guardar[0], 0, _now_iso(),
+                    llega[3], llega[4], guardar[1], user_id, guardar[2]))
+            conn.execute("DELETE FROM sync_items WHERE key = ?", (key,))
+        for a in aparatos:
+            # Lo que ese aparato vio de la clave vieja es lo que tiene. Si ya
+            # había visto la buena, manda esa (salvo que acabe de llegar).
+            conn.execute(
+                f"UPDATE OR {'IGNORE' if ya_estaba else 'REPLACE'} device_seen "
+                "SET item_key = ? WHERE device_id = ? AND item_key = ?",
+                (buena, a, key))
+            conn.execute("DELETE FROM device_seen "
+                         "WHERE device_id = ? AND item_key = ?", (a, key))
+    return n
+
+
+def _bloques_de_dos_cuentas(item_key: str, hay, llega) -> Optional[tuple]:
+    """(payload, hash, fusion) del bloque [hay] de una cuenta junto con el que
+    [llega] de otra, o None si no aporta nada. En lo que choquen manda lo que
+    ya estaba."""
+    if hay[1]:
+        return llega[0], llega[5], 0
+    try:
+        suyo = json.loads(hay[0])
+        junto = fusion.fusionar(item_key, None, suyo, json.loads(llega[0]))
+    except Exception as e:  # noqa: BLE001 - se queda lo de la cuenta
+        logger.warning(f"[Fusion] {item_key} de dos cuentas, sin juntar: {e}")
+        return None
+    if fusion.igual(junto, suyo):
+        return None
+    return json.dumps(junto, default=str), _payload_hash(junto), 1
+
+
+def _ya_se_lo_llevaron(conn, key: str, buena: str, de_quien: str,
+                       aparatos: List[str]) -> bool:
+    marcas = ",".join("?" * len(aparatos))
+    return conn.execute(
+        f"SELECT 1 FROM device_seen WHERE (item_key = ? "
+        f"AND device_id IN ({marcas}) AND device_id != ?) "
+        f"OR (item_key = ? AND device_id = ?) LIMIT 1",
+        (key, *aparatos, de_quien, buena, de_quien)).fetchone() is not None
+
+
 def _assign_orphan_data(conn: sqlite3.Connection, device_id: str, user_id: str):
     """Asigna datos huérfanos (sin user_id) que pertenecen a este device_id."""
-    conn.execute(
-        "UPDATE sync_items SET user_id = ? WHERE last_device_id = ? AND (user_id = '' OR user_id IS NULL)",
-        (user_id, device_id),
-    )
+    _llevar_a_la_cuenta(conn, user_id, conn.execute(
+        "SELECT key, data_type, item_key FROM sync_items "
+        "WHERE last_device_id = ? AND (user_id = '' OR user_id IS NULL)",
+        (device_id,)).fetchall(), [device_id])
     for tabla in ('detected_tracks_sync', 'listen_sets_sync'):
         try:
             conn.execute(
@@ -957,7 +1078,8 @@ def _assign_orphan_data(conn: sqlite3.Connection, device_id: str, user_id: str):
             pass  # Table may not exist yet
 
 
-def _migrate_abandoned_account(conn: sqlite3.Connection, old_user: str, new_user: str):
+def _migrate_abandoned_account(conn: sqlite3.Connection, old_user: str,
+                               new_user: str, device_id: str):
     """Si el device era el ULTIMO de su cuenta vieja, se lleva sus datos.
 
     `_assign_orphan_data` solo rescata items SIN `user_id`. Pero un dispositivo
@@ -984,10 +1106,9 @@ def _migrate_abandoned_account(conn: sqlite3.Connection, old_user: str, new_user
     if quedan > 0:
         return
 
-    movidos = conn.execute(
-        "UPDATE sync_items SET user_id = ? WHERE user_id = ?",
-        (new_user, old_user),
-    ).rowcount
+    movidos = _llevar_a_la_cuenta(conn, new_user, conn.execute(
+        "SELECT key, data_type, item_key FROM sync_items WHERE user_id = ?",
+        (old_user,)).fetchall(), [device_id])
     for tabla in ('detected_tracks_sync', 'listen_sets_sync'):
         try:
             conn.execute(
@@ -1011,6 +1132,72 @@ def _migrate_abandoned_account(conn: sqlite3.Connection, old_user: str, new_user
     logger.info(
         f"Cuenta {old_user} sin dispositivos: {movidos} items migrados a {new_user}"
     )
+
+
+def arreglar_claves_sueltas() -> int:
+    """Las filas que una vinculación de antes del 2026-12-25 dejó con la clave
+    de la cuenta vieja (ver `_llevar_a_la_cuenta`). La llama el mantenimiento
+    diario; cuando ya no queda ninguna son dos cuentas por índice y cuenta."""
+    conn = sqlite3.connect(_DB_PATH, timeout=30.0)
+    arregladas = 0
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        cuentas = [u for (u,) in conn.execute(
+            "SELECT DISTINCT user_id FROM sync_items") if u
+            and u != "__collective__"]
+        for u in cuentas:
+            # '}' es el carácter que va detrás de '|'.
+            desde, hasta = f"{u}|", f"{u}}}"
+            total = conn.execute("SELECT COUNT(*) FROM sync_items "
+                                 "WHERE user_id = ?", (u,)).fetchone()[0]
+            buenas = conn.execute(
+                "SELECT COUNT(*) FROM sync_items WHERE key >= ? AND key < ?",
+                (desde, hasta)).fetchone()[0]
+            if total == buenas:
+                continue
+            sueltas = conn.execute(
+                "SELECT key, data_type, item_key FROM sync_items "
+                "WHERE user_id = ? AND NOT (key >= ? AND key < ?)",
+                (u, desde, hasta)).fetchall()
+            aparatos = _get_all_device_ids_for_user(conn, u)
+            for i in range(0, len(sueltas), _PUSH_POR_TANDA):
+                conn.execute("BEGIN IMMEDIATE")
+                arregladas += _llevar_a_la_cuenta(
+                    conn, u, sueltas[i:i + _PUSH_POR_TANDA], aparatos,
+                    ya_estaba=True)
+                conn.commit()
+        return arregladas
+    finally:
+        conn.close()
+
+
+def soltar_copias_de_analisis(tanda: int = 2000, pausa_s: float = 0.05) -> int:
+    """Quita de `device_seen` las copias de los análisis, que ya no usa nadie
+    (ver `_apuntar_seen`). El fichero no encoge, pero su sitio se reutiliza y
+    la copia semanal (`VACUUM INTO`) deja de llevarlas. Por tandas y con
+    pausa: el sync escribe en la misma base."""
+    conn = sqlite3.connect(_DB_PATH, timeout=30.0)
+    quitadas = desde = 0
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        ultima = conn.execute("SELECT MAX(rowid) FROM device_seen"
+                              ).fetchone()[0] or 0
+        while desde <= ultima:
+            hasta = desde + tanda
+            n = conn.execute(
+                "UPDATE device_seen SET payload = NULL "
+                "WHERE rowid > ? AND rowid <= ? AND payload IS NOT NULL "
+                "AND item_key LIKE '%|analysis|%' "
+                "AND item_key NOT LIKE '%|analysis|all_analysis'",
+                (desde, hasta)).rowcount
+            conn.commit()
+            quitadas += n
+            desde = hasta
+            if n and pausa_s:
+                time.sleep(pausa_s)
+        return quitadas
+    finally:
+        conn.close()
 
 
 class LinkGenerateRequest(BaseModel):
@@ -1160,7 +1347,8 @@ async def sync_link_join(req: LinkJoinRequest, request: Request):
     # Migrar datos huérfanos
     _assign_orphan_data(conn, req.device_id, target_user_id)
     if existing_user and existing_user != target_user_id:
-        _migrate_abandoned_account(conn, existing_user, target_user_id)
+        _migrate_abandoned_account(conn, existing_user, target_user_id,
+                                   req.device_id)
 
     # No consumir el código: se mantiene válido hasta que expire (10 min)
     # para permitir vincular múltiples dispositivos con el mismo código.
@@ -1252,96 +1440,457 @@ class PushRequest(BaseModel):
     device_id: str
     device_type: str = "unknown"
     changes: list[SyncChange]
+    # «Lo de este aparato es lo bueno»: los bloques de organización sustituyen
+    # a los del servidor en vez de juntarse con ellos (rechazar los cambios del
+    # móvil desde el escritorio). Un cliente anterior al 2026-12-25 no lo manda.
+    sustituye: bool = False
 
 
 # ── PUSH ─────────────────────────────────────────────────────
 
+# Cuántos elementos por transacción. Render corre UN proceso y el bucle también
+# escribe en sync.db (`_record_sync_auth`, en cada petición): una transacción
+# larga en el hilo lo dejaría esperando el cerrojo.
+_PUSH_POR_TANDA = 200
+
+
 @sync_router.post("/push")
 async def sync_push(req: PushRequest):
-    """Push sobreescribe la verdad del backend. Last-write-wins.
+    """Lo que un aparato sube de su biblioteca.
 
     Multi-tenant: cada item se etiqueta con el user_id del dispositivo.
-    Tipos colectivos (cue_memory, collective_notes, manual_edits) se
-    almacenan con user_id='__collective__' y son visibles para todos.
+
+    Un análisis (un item por tema) lo sustituye el último que llega. Los seis
+    bloques de organización se JUNTAN con lo que haya subido otro aparato
+    mientras tanto (`fusion.py`, desde el 2026-12-25). Y nadie pisa nada
+    repitiendo lo que ya tenía: ver `_push_con`.
+
+    En un hilo desde ese mismo día: la primera subida de una biblioteca de
+    5.000 temas son 20 MB de JSON que calcular y guardar.
     """
-    conn = _get_conn()
-    user_id = _require_user_id(conn, req.device_id)
-    synced = 0
-    skipped = 0
+    user_id = _require_user_id(_get_conn(), req.device_id)
+    return await run_in_threadpool(_push_de, req, user_id)
+
+
+def _push_de(req: PushRequest, user_id: str) -> dict:
+    conn = _conexion_para_un_hilo()
+    propia = conn is not _get_conn()
+    try:
+        return _push_con(conn, req, user_id)
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        if propia:
+            conn.close()
+
+
+def _apuntar_seen(conn: sqlite3.Connection, device_id: str, key: str,
+                  item_hash: str, payload_json: Optional[str]) -> None:
+    """Lo que [device_id] tiene de [key], dicho por él: lo que acaba de subir o
+    lo que confirma que le llegó. La copia solo se guarda de los bloques: es la
+    BASE de su próxima fusión. De un análisis basta el hash — guardar otra
+    copia de cada tema por aparato era media sync.db (3,8 GB el 2026-11-21)."""
+    conn.execute(
+        """INSERT INTO device_seen (device_id, item_key, hash, payload, antes)
+           VALUES (?, ?, ?, ?, NULL)
+           ON CONFLICT(device_id, item_key)
+           DO UPDATE SET hash = excluded.hash, payload = excluded.payload,
+                         antes = NULL""",
+        (device_id, key, item_hash, payload_json))
+
+
+def _apuntar_servido(conn: sqlite3.Connection, device_id: str, key: str,
+                     item_hash: str, payload_json: Optional[str]) -> None:
+    """Lo que se le MANDA a un aparato que no confirma (hasta la 2.11.0). Se da
+    por visto para no mandarlo otra vez, y se guarda qué tenía antes, por si
+    resulta que no le llegó."""
+    conn.execute(
+        """INSERT INTO device_seen (device_id, item_key, hash, payload, antes)
+           VALUES (?, ?, ?, ?, 'null')
+           ON CONFLICT(device_id, item_key) DO UPDATE SET
+               antes = CASE
+                   WHEN device_seen.hash = excluded.hash
+                       THEN device_seen.antes
+                   WHEN device_seen.antes IS NOT NULL
+                       THEN device_seen.antes
+                   WHEN excluded.payload IS NULL
+                       THEN '"' || device_seen.hash || '"'
+                   ELSE COALESCE(device_seen.payload, 'null')
+               END,
+               hash = excluded.hash, payload = excluded.payload""",
+        (device_id, key, item_hash, payload_json))
+
+
+def _no_le_llego(conn: sqlite3.Connection, device_id: str,
+                 con_los_que_ya_tenia: bool) -> None:
+    """Lo último que se le mandó no le llegó: `device_seen` vuelve a decir lo
+    de antes, y así sale otra vez.
+
+    Un bloque del que ya tenía una versión solo si hay pruebas de que no la
+    cambió ([con_los_que_ya_tenia]): esos clientes se lo aplican ENCIMA del
+    suyo, donde puede haber cambios que aún no han subido."""
+    conn.execute("DELETE FROM device_seen "
+                 "WHERE device_id = ? AND antes = 'null'", (device_id,))
+    conn.execute("UPDATE device_seen SET hash = TRIM(antes, '\"'), antes = NULL "
+                 "WHERE device_id = ? AND antes LIKE '\"%'", (device_id,))
+    if con_los_que_ya_tenia:
+        for key, antes in conn.execute(
+                "SELECT item_key, antes FROM device_seen "
+                "WHERE device_id = ? AND antes IS NOT NULL",
+                (device_id,)).fetchall():
+            _apuntar_seen(conn, device_id, key,
+                          _payload_hash(json.loads(antes)), antes)
+
+
+def _pide_otra_sin_haber_subido(conn: sqlite3.Connection,
+                                device_id: str) -> None:
+    """La app sube lo suyo nada más aplicarse una descarga. Si pide otra sin
+    haber subido nada, la anterior no le llegó entera (espera 30 s como mucho,
+    y una biblioteca grande con mala conexión tarda más; o se cerró a medias).
+    Hasta el 2026-12-25 el servidor ya la daba por entregada y no la volvía a
+    mandar: el segundo ordenador se quedaba sin la biblioteca, en verde.
+
+    Dos veces como mucho, por si es uno que no tenía nada que subir."""
+    fila = conn.execute("SELECT sin_respuesta FROM user_devices "
+                        "WHERE device_id = ?", (device_id,)).fetchone()
+    if fila and 1 <= fila[0] <= 2:
+        logger.info(f"[Sync] {device_id}: la descarga anterior no le llegó, "
+                    "se le manda otra vez")
+        _no_le_llego(conn, device_id, con_los_que_ya_tenia=False)
+        conn.commit()
+
+
+def _ha_subido(conn: sqlite3.Connection, device_id: str,
+               no_le_llego: bool) -> None:
+    """Lo último de cada subida: da por llegados los temas que se le mandaron,
+    o por perdidos si sus bloques dicen que no ([no_le_llego])."""
+    fila = conn.execute("SELECT sin_respuesta FROM user_devices "
+                        "WHERE device_id = ?", (device_id,)).fetchone()
+    if not no_le_llego and not (fila and fila[0]):
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    if no_le_llego:
+        _no_le_llego(conn, device_id, con_los_que_ya_tenia=True)
+    else:
+        conn.execute("UPDATE device_seen SET antes = NULL "
+                     "WHERE device_id = ? AND antes IS NOT NULL "
+                     "AND payload IS NULL", (device_id,))
+    conn.execute("UPDATE user_devices SET sin_respuesta = 0 "
+                 "WHERE device_id = ?", (device_id,))
+    conn.commit()
+
+
+def _con_copia(data_type: str, item_key: str) -> bool:
+    """¿Se guarda en `device_seen` la copia, además del hash? De todo menos de
+    los análisis por tema (el blob `all_analysis` es de clientes anteriores a
+    la 2.9.3, y `/sync/pending` cuenta sus diferencias con ella)."""
+    return data_type != "analysis" or item_key == "all_analysis"
+
+
+def _quitable_por(conn: sqlite3.Connection, device_id: str,
+                  user_id: str) -> Callable[[Any], bool]:
+    """¿Pudo [device_id] quitar a propósito este tema de un favorito, una
+    sesión o una carpeta? No, si el tema está vivo en la cuenta y a él no le ha
+    llegado: hasta la 2.11.0 la app, al arrancar, limpiaba de sus favoritos y
+    sesiones los temas que no reconocía, y subía la lista recortada. Un móvil
+    recién vinculado, con la biblioteca a medio bajar, vaciaba así los
+    favoritos y las sesiones del escritorio."""
+    vistos: Dict[str, bool] = {}
+
+    def puede(tema: Any) -> bool:
+        if not isinstance(tema, str):
+            return True
+        if tema not in vistos:
+            key = f"{user_id}|analysis|{tema}"
+            fila = conn.execute(
+                "SELECT last_device_id, deleted FROM sync_items WHERE key = ?",
+                (key,)).fetchone()
+            vistos[tema] = (
+                fila is None or bool(fila[1]) or fila[0] == device_id
+                or conn.execute(
+                    "SELECT 1 FROM device_seen "
+                    "WHERE device_id = ? AND item_key = ?",
+                    (device_id, key)).fetchone() is not None)
+        return vistos[tema]
+
+    return puede
+
+
+_UPSERT_ITEM = """INSERT INTO sync_items
+       (key, data_type, item_key, payload, deleted, updated_at,
+        last_device_id, device_type, hash, user_id, fusion)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+   ON CONFLICT(key) DO UPDATE SET
+       payload = excluded.payload,
+       deleted = excluded.deleted,
+       updated_at = excluded.updated_at,
+       last_device_id = excluded.last_device_id,
+       device_type = excluded.device_type,
+       hash = excluded.hash,
+       user_id = excluded.user_id,
+       fusion = excluded.fusion"""
+
+
+def _push_con(conn: sqlite3.Connection, req: PushRequest,
+              user_id: str) -> dict:
     now = _now_iso()
+    synced = skipped = 0
+    fusionados: List[str] = []
+    no_le_llego = False
+    sueltos = []
 
     for change in req.changes:
-        # Colectivos: clave global. Privados: clave scoped por usuario.
         if _is_collective(change.data_type):
-            key = f"{change.data_type}|{change.item_key}"
-            item_user_id = "__collective__"
-        else:
-            key = f"{user_id}|{change.data_type}|{change.item_key}"
-            item_user_id = user_id
-
-        change_time = change.updated_at or now
-        new_hash = _payload_hash(change.payload)
-        payload_json = json.dumps(change.payload, default=str)
-
-        # Si ya existe con el mismo hash, skip
-        row = conn.execute(
-            "SELECT hash FROM sync_items WHERE key = ?", (key,)
-        ).fetchone()
-        if row and row[0] == new_hash:
-            skipped += 1
-            conn.execute(
-                """INSERT INTO device_seen (device_id, item_key, hash, payload)
-                   VALUES (?, ?, ?, ?)
-                   ON CONFLICT(device_id, item_key) DO UPDATE SET hash = ?, payload = ?""",
-                (req.device_id, key, new_hash, payload_json, new_hash, payload_json),
-            )
+            skipped += 1  # ver COLLECTIVE_DATA_TYPES
             continue
+        key = f"{user_id}|{change.data_type}|{change.item_key}"
+        if (not change.deleted
+                and _TIPO_DEL_BLOQUE.get(change.item_key) == change.data_type):
+            plan = _guardar_bloque(conn, req, user_id, key, change, now)
+            synced += plan.como != "igual"
+            skipped += plan.como == "igual"
+            no_le_llego = no_le_llego or plan.no_le_llego
+            if plan.como == "junto":
+                fusionados.append(change.item_key)
+            continue
+        sueltos.append((
+            key, change.data_type, change.item_key,
+            json.dumps(change.payload, default=str),
+            1 if change.deleted else 0, change.updated_at or now,
+            _payload_hash(change.payload)))
 
-        # Upsert del item con user_id
+    for i in range(0, len(sueltos), _PUSH_POR_TANDA):
+        conn.execute("BEGIN IMMEDIATE")
+        for (key, data_type, item_key, payload_json, borrado, cuando,
+             nuevo) in sueltos[i:i + _PUSH_POR_TANDA]:
+            fila = conn.execute(
+                "SELECT hash, deleted, device_type FROM sync_items "
+                "WHERE key = ?", (key,)).fetchone()
+            visto = conn.execute(
+                "SELECT hash FROM device_seen "
+                "WHERE device_id = ? AND item_key = ?",
+                (req.device_id, key)).fetchone()
+            copia = payload_json if _con_copia(data_type, item_key) else None
+            if fila and fila[0] == nuevo and bool(fila[1]) == bool(borrado):
+                skipped += 1
+            elif fila and visto and not borrado and (
+                    visto[0] == nuevo or _borrado_por_el_pc(fila, visto, req)):
+                # Sube otra vez lo que ya tenía, y otro aparato lo ha cambiado
+                # después; o el PC lo borró y el móvil no lo sabe todavía. No
+                # se pisa. `visto` se queda como está, que es lo que hace que
+                # le llegue el cambio.
+                skipped += 1
+                continue
+            else:
+                conn.execute(_UPSERT_ITEM, (
+                    key, data_type, item_key, payload_json, borrado, cuando,
+                    req.device_id, req.device_type, nuevo, user_id, 0))
+                synced += 1
+            _apuntar_seen(conn, req.device_id, key, nuevo, copia)
+        conn.commit()
+    _ha_subido(conn, req.device_id, no_le_llego)
+
+    return {"synced": synced, "skipped": skipped, "conflicts": [],
+            "fusionados": fusionados, "timestamp": now, "user_id": user_id}
+
+
+def _borrado_por_el_pc(fila, visto, req: PushRequest) -> bool:
+    """¿Este tema lo borró un escritorio y el móvil que lo sube no se ha
+    enterado? Entonces no lo resucita («el PC manda»): lo que sube suele ser un
+    retoque automático (el ISRC, la portada), y al sincronizar le llegará el
+    borrado, a su papelera."""
+    hash_actual, borrado, tipo = fila
+    return (bool(borrado) and visto[0] != hash_actual
+            and is_desktop_platform(tipo)
+            and is_mobile_platform(req.device_type))
+
+
+class _Plan(NamedTuple):
+    """Qué hacer con un bloque que sube un aparato."""
+    como: str                     # `guardado`, `junto` o `igual`
+    payload: Optional[str]        # lo que se guarda (`igual`: nada)
+    hash: Optional[str]
+    visto: tuple                  # (hash, copia) para device_seen
+    no_le_llego: bool = False     # lo último que se le mandó
+
+
+def _guardar_bloque(conn: sqlite3.Connection, req: PushRequest, user_id: str,
+                    key: str, change: SyncChange, now: str) -> _Plan:
+    """Guarda un bloque de organización, junto con lo que haya subido otro
+    aparato de la cuenta.
+
+    La fusión se calcula FUERA de la transacción (los cues de una biblioteca
+    grande son más de 1 MB) y al escribir se comprueba que nadie lo haya
+    cambiado entretanto."""
+    for _ in range(5):
+        fila = conn.execute(
+            "SELECT hash, deleted, payload, last_device_id, device_type, "
+            "       fusion FROM sync_items WHERE key = ?", (key,)).fetchone()
+        visto = conn.execute(
+            "SELECT hash, payload, antes FROM device_seen "
+            "WHERE device_id = ? AND item_key = ?",
+            (req.device_id, key)).fetchone()
+        plan = _decidir(conn, req, user_id, change, fila, visto)
+
+        conn.execute("BEGIN IMMEDIATE")
+        ahora = conn.execute("SELECT hash, deleted FROM sync_items "
+                             "WHERE key = ?", (key,)).fetchone()
+        if ahora != (fila[:2] if fila else None):
+            conn.rollback()  # otro aparato ha escrito mientras se juntaba
+            continue
+        if plan.payload is not None:
+            conn.execute(_UPSERT_ITEM, (
+                key, change.data_type, change.item_key, plan.payload, 0,
+                change.updated_at or now, req.device_id, req.device_type,
+                plan.hash, user_id, 1 if plan.como == "junto" else 2))
+        elif plan.visto[0] != fila[0] and fila[3] == req.device_id:
+            # Se queda lo del servidor, que lo escribió este mismo aparato: sin
+            # la marca, el filtro del eco no se lo devolvería.
+            conn.execute("UPDATE sync_items SET fusion = 1 WHERE key = ?",
+                         (key,))
+        _apuntar_seen(conn, req.device_id, key, *plan.visto)
+        conn.commit()
+        return plan
+    raise HTTPException(status_code=503, detail="Sync busy, try again")
+
+
+def _decidir(conn, req: PushRequest, user_id: str, change: SyncChange,
+             fila, visto) -> _Plan:
+    nuevo = _payload_hash(change.payload)
+    payload_json = json.dumps(change.payload, default=str)
+    lo_suyo = (nuevo, payload_json)
+    guardar = _Plan("guardado", payload_json, nuevo, lo_suyo)
+    if fila is None or fila[1] or req.sustituye:
+        return guardar
+    if fila[0] == nuevo:
+        return _Plan("igual", None, None, lo_suyo)
+    try:
+        suyo = json.loads(fila[2])
+        base, lo_que_tenia, perdido = _base_de(req, change, fila, visto)
+        if base is not None and fusion.igual(base, change.payload):
+            # Lo mismo que ya tenía: no dice nada nuevo, y lo del servidor sí.
+            return _Plan("igual", None, None, lo_que_tenia, perdido)
+        junto = fusion.fusionar(
+            change.item_key, base, change.payload, suyo,
+            quitable=_quitable_por(conn, req.device_id, user_id))
+        if fusion.igual(junto, change.payload):
+            return guardar._replace(no_le_llego=perdido)
+        if fusion.igual(junto, suyo):
+            return _Plan("igual", None, None, lo_suyo, perdido)
+    except Exception as e:  # noqa: BLE001 - un bloque raro no tumba el sync
+        logger.warning(f"[Fusion] {change.item_key} no se pudo juntar ({e}): "
+                       "se queda lo que llega")
+        return guardar
+    logger.info(f"[Fusion] {change.item_key} de dos aparatos de una cuenta, "
+                "juntos")
+    return _Plan("junto", json.dumps(junto, default=str),
+                 _payload_hash(junto), lo_suyo, perdido)
+
+
+# Los bloques que un escritorio con carpetas propias NO se aplica si vienen de
+# un móvil (`_rejectMobileBlockOnDesktop`, hasta la 2.11.0).
+_LOS_DEL_PC = frozenset({"all_folders", "all_collections"})
+
+
+def _base_de(req: PushRequest, change: SyncChange, fila, visto) -> tuple:
+    """(de qué partía este aparato, qué se apunta si no trae nada nuevo, si lo
+    último que se le mandó se quedó por el camino)."""
+    if visto is None:
+        return None, None, False
+    su_hash, copia, antes = visto
+    perdido = antes is not None and not fusion.se_aplico(
+        json.loads(antes), json.loads(copia), change.payload)
+    if perdido:
+        copia = antes
+        if (change.item_key in _LOS_DEL_PC
+                and is_desktop_platform(req.device_type)
+                and is_mobile_platform(fila[4])):
+            perdido = False  # le llegó y lo rechazó: no se le insiste
+        else:
+            su_hash = _payload_hash(json.loads(antes))
+    base = json.loads(copia) if copia else None
+    if _de_antes(fila[5], fila[4], req.device_type):
+        base = None
+    return base, (su_hash, copia), perdido
+
+
+def _de_antes(marca: int, tipo_de_quien_lo_subio: Optional[str],
+              tipo_de_este: Optional[str]) -> bool:
+    """¿Este bloque lo dejó un MÓVIL antes del 2026-12-25? Entonces pudo pisar
+    lo del ordenador sin verlo, y lo que ahí falta no es un borrado: se junta
+    todo lo de los dos, una vez."""
+    return (marca == 0 and is_mobile_platform(tipo_de_quien_lo_subio)
+            and is_desktop_platform(tipo_de_este))
+
+
+def _rescatar_lo_pisado(conn: sqlite3.Connection, device_id: str,
+                        user_id: str) -> None:
+    """Antes de que un ordenador se aplique un bloque que un móvil subió ENCIMA
+    del suyo (hasta el 2026-12-25), se junta con lo último que tuvo ese
+    ordenador (ver `_de_antes`). Son seis búsquedas por clave, y solo escribe
+    la primera vez."""
+    fila = conn.execute("SELECT device_type FROM user_devices "
+                        "WHERE device_id = ?", (device_id,)).fetchone()
+    if not fila or not is_desktop_platform(fila[0]):
+        return
+    claves = [f"{user_id}|{tipo}|{bloque}"
+              for bloque, tipo in _TIPO_DEL_BLOQUE.items()]
+    for key, item_key, tipo, marca, su_hash, suyo, mio in conn.execute(
+            "SELECT si.key, si.item_key, si.device_type, si.fusion, si.hash, "
+            "       si.payload, ds.payload "
+            "FROM sync_items si JOIN device_seen ds "
+            "  ON ds.device_id = ? AND ds.item_key = si.key "
+            f"WHERE si.key IN ({','.join('?' * len(claves))}) "
+            "  AND si.fusion = 0 AND si.deleted = 0 "
+            "  AND si.last_device_id != ? AND ds.hash != si.hash "
+            "  AND ds.payload IS NOT NULL",
+            (device_id, *claves, device_id)).fetchall():
+        if not _de_antes(marca, tipo, fila[0]):
+            continue
+        try:
+            suyo = json.loads(suyo)
+            junto = fusion.fusionar(item_key, None, json.loads(mio), suyo)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Fusion] {item_key} de antes, sin juntar: {e}")
+            continue
+        if fusion.igual(junto, suyo):
+            continue
         conn.execute(
-            """INSERT INTO sync_items
-                   (key, data_type, item_key, payload, deleted,
-                    updated_at, last_device_id, device_type, hash, user_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(key) DO UPDATE SET
-                   payload = excluded.payload,
-                   deleted = excluded.deleted,
-                   updated_at = excluded.updated_at,
-                   last_device_id = excluded.last_device_id,
-                   device_type = excluded.device_type,
-                   hash = excluded.hash,
-                   user_id = excluded.user_id""",
-            (key, change.data_type, change.item_key, payload_json,
-             1 if change.deleted else 0, change_time,
-             req.device_id, req.device_type, new_hash, item_user_id),
-        )
-        synced += 1
-
-        conn.execute(
-            """INSERT INTO device_seen (device_id, item_key, hash, payload)
-               VALUES (?, ?, ?, ?)
-               ON CONFLICT(device_id, item_key) DO UPDATE SET hash = ?, payload = ?""",
-            (req.device_id, key, new_hash, payload_json, new_hash, payload_json),
-        )
-
+            "UPDATE sync_items SET payload = ?, hash = ?, fusion = 1, "
+            "updated_at = ? WHERE key = ? AND hash = ?",
+            (json.dumps(junto, default=str), _payload_hash(junto), _now_iso(),
+             key, su_hash))
+        logger.info(f"[Fusion] {item_key}: rescatado lo que un móvil pisó")
     conn.commit()
-    return {"synced": synced, "skipped": skipped, "conflicts": [], "timestamp": now, "user_id": user_id}
+
+
+_TIPO_DEL_BLOQUE = {
+    "all_favorites": "favorite",
+    "all_sessions": "session",
+    "all_folders": "folder",
+    "all_collections": "collection",
+    "all_overrides": "override",
+    "all_cues": "cue",
+}
 
 
 # ── PULL ─────────────────────────────────────────────────────
 
 @sync_router.get("/pull/{device_id}")
 async def sync_pull(
+    request: Request,
     device_id: str,
     since: Optional[str] = None,
     full: bool = False,
     types: Optional[str] = None,
     limit: int = 0,   # 0 = sin paginación (compat con clientes viejos)
     offset: int = 0,  # solo se usa cuando limit > 0
+    confirmar: bool = False,
 ):
     """Descarga items cuyo hash sea DIFERENTE al que este dispositivo conoce.
 
-    Multi-tenant: solo devuelve items del MISMO usuario + colectivos.
+    Multi-tenant: solo devuelve items del MISMO usuario.
     Filtra por user_id (no por device_id como antes).
 
     full=true → IGNORA device_seen Y la exclusión por `last_device_id`, y
@@ -1362,15 +1911,44 @@ async def sync_pull(
     El cliente móvil descarga 200 items a la vez y aplica cada página antes
     de pedir la siguiente. Así el pico de RAM es ~200 items en vez de ~5000.
     has_more=true en la respuesta indica que quedan páginas por descargar.
+
+    confirmar=true (desde el 2026-12-25) → lo que sale NO se da por visto:
+    el aparato lo dice después, con `POST /sync/recibido`, cuando ya lo ha
+    aplicado. Sin eso, una descarga que se corta (30 s de espera, una
+    biblioteca grande) se perdía para siempre: el servidor la daba por
+    entregada y no volvía a mandarla.
     """
     user_id = _require_user_id(_get_conn(), device_id)
     type_list = (
         [t.strip() for t in types.split(",") if t.strip()] if types else None
     )
     # Fuera del event loop (auditoría S7, 2026-11-13): Render corre UN proceso
-    # de uvicorn, y esto lee y escribe sync.db y decodifica cada payload.
-    return await run_in_threadpool(
-        _pull_de, device_id, user_id, full, type_list, limit, offset)
+    # de uvicorn, y esto lee y escribe sync.db. Con el JSON y la compresión
+    # dentro: hasta el 2026-12-25 los hacía FastAPI en el bucle, y la descarga
+    # de 5.000 temas paraba a todo el mundo dos segundos.
+    cuerpo, cabeceras = await run_in_threadpool(
+        _pull_en_json, device_id, user_id, full, type_list, limit, offset,
+        confirmar, "gzip" in request.headers.get("accept-encoding", ""))
+    return Response(cuerpo, media_type="application/json", headers=cabeceras)
+
+
+def _pull_en_json(*args) -> tuple:
+    """(cuerpo, cabeceras) de `/sync/pull`. El payload de cada elemento va tal
+    como está guardado, que ya es JSON: no se lee para volver a escribirlo.
+
+    Comprimido son unas SIETE veces menos bytes (17 MB → 2,5 con 5.000 temas),
+    y la app deja la descarga a los 30 s. Todas las versiones lo entienden: el
+    HttpClient de Dart pide gzip y lo deshace solo."""
+    *args, acepta_gzip = args
+    r = _pull_de(*args)
+    cambios = ",".join(
+        json.dumps(c)[:-1] + ', "payload": ' + payload + "}"
+        for c, payload in r.pop("changes"))
+    cuerpo = (json.dumps(r)[:-1] + ', "changes": [' + cambios + "]}").encode()
+    if not acepta_gzip or len(cuerpo) < 1024:
+        return cuerpo, {"Vary": "Accept-Encoding"}
+    return gzip.compress(cuerpo, 5), {"Content-Encoding": "gzip",
+                                      "Vary": "Accept-Encoding"}
 
 
 def _conexion_para_un_hilo() -> sqlite3.Connection:
@@ -1393,7 +1971,8 @@ def _conexion_para_un_hilo() -> sqlite3.Connection:
 
 
 def _pull_de(device_id: str, user_id: str, full: bool,
-             type_list: Optional[List[str]], limit: int, offset: int) -> dict:
+             type_list: Optional[List[str]], limit: int, offset: int,
+             confirmar: bool = False) -> dict:
     """El cuerpo de `/sync/pull`. Hasta el 2026-11-13 leía TODAS las filas de
     la cuenta con su payload, hacía `json.loads` de todas y solo entonces
     recortaba la página: el primer pull de un móvil con 10.000 elementos eran
@@ -1403,14 +1982,26 @@ def _pull_de(device_id: str, user_id: str, full: bool,
     conn = _conexion_para_un_hilo()
     propia = conn is not _get_conn()
     try:
-        return _pull_con(conn, device_id, user_id, full, type_list,
-                         limit, offset)
+        _rescatar_lo_pisado(conn, device_id, user_id)
+        # Con `limit` y sin `full`, pedir la página siguiente es lo normal.
+        se_vigila = not (full or confirmar or limit)
+        if se_vigila:
+            _pide_otra_sin_haber_subido(conn, device_id)
+        r = _pull_con(conn, device_id, user_id, full, type_list,
+                      limit, offset, confirmar)
+        if se_vigila and r["changes"]:
+            conn.execute("UPDATE user_devices "
+                         "SET sin_respuesta = sin_respuesta + 1 "
+                         "WHERE device_id = ?", (device_id,))
+            conn.commit()
+        return r
     finally:
         if propia:
             conn.close()
 
 
-def _pull_con(conn, device_id, user_id, full, type_list, limit, offset):
+def _pull_con(conn, device_id, user_id, full, type_list, limit, offset,
+              confirmar):
     # Orden por rowid: paginación estable (rowid no cambia para las filas que
     # ya existen; las nuevas van al final).
     #
@@ -1425,9 +2016,14 @@ def _pull_con(conn, device_id, user_id, full, type_list, limit, offset):
     #
     # Sin full, lo que este aparato ya conoce con ese mismo hash
     # (`device_seen`) no sale: lo filtra el JOIN, no Python.
+    #
+    # Un bloque que juntó el servidor (`fusion = 1`) no es el eco de nadie:
+    # sale también para el aparato que lo subió, y SIN `last_device_id`, para
+    # que el cliente no lo tome por su propio eco y lo tire.
     sql = (
         "SELECT si.key, si.data_type, si.item_key, si.payload, si.deleted, "
-        "       si.updated_at, si.device_type, si.hash, si.last_device_id "
+        "       si.updated_at, si.device_type, si.hash, "
+        "       CASE WHEN si.fusion = 1 THEN NULL ELSE si.last_device_id END "
         "FROM sync_items si "
     )
     params: list = []
@@ -1435,10 +2031,11 @@ def _pull_con(conn, device_id, user_id, full, type_list, limit, offset):
         sql += ("LEFT JOIN device_seen ds ON ds.device_id = ? "
                 "AND ds.item_key = si.key ")
         params.append(device_id)
-    sql += "WHERE (si.user_id = ? OR si.user_id = '__collective__')"
+    sql += "WHERE si.user_id = ?"
     params.append(user_id)
     if not full:
-        sql += " AND si.last_device_id != ? AND ds.hash IS NOT si.hash"
+        sql += (" AND (si.last_device_id != ? OR si.fusion = 1) "
+                "AND ds.hash IS NOT si.hash")
         params.append(device_id)
     if type_list:
         placeholders = ",".join("?" for _ in type_list)
@@ -1453,8 +2050,11 @@ def _pull_con(conn, device_id, user_id, full, type_list, limit, offset):
     #                 marca como vista); honrar además el `offset` saltaba
     #                 `limit` items por página (5.000 paginados de 200 en 200
     #                 entregaban 2.600). Aquí el offset se IGNORA.
+    #   confirmar=true -> lo que ve este aparato avanza cuando lo confirma, no
+    #                 al servirlo: `offset` son los que ha dejado sin
+    #                 confirmar a propósito, que siguen los primeros.
     # Se pide una fila de más para saber si quedan (`has_more`).
-    effective_offset = offset if full else 0
+    effective_offset = offset if (full or confirmar) else 0
     if limit > 0:
         sql += " LIMIT ? OFFSET ?"
         params.extend([limit + 1, max(0, effective_offset)])
@@ -1467,33 +2067,99 @@ def _pull_con(conn, device_id, user_id, full, type_list, limit, offset):
     changes = []
     for (key, data_type, item_key, payload_json, deleted, updated_at,
          device_type, item_hash, last_device_id) in rows:
-        changes.append({
+        changes.append(({
             "data_type":   data_type,
             "item_key":    item_key,
-            "payload":     json.loads(payload_json),
             "deleted":     bool(deleted),
             "updated_at":  updated_at,
             "device_type": device_type,
             "last_device_id": last_device_id,
-        })
+            "clave":       key,
+            "hash":        item_hash,
+        }, payload_json))
 
-    # Marcar como vistos, reutilizando el payload ya leído.
-    conn.executemany(
-        """INSERT INTO device_seen (device_id, item_key, hash, payload)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(device_id, item_key) DO UPDATE SET hash = ?, payload = ?""",
-        [(device_id, r[0], r[7], r[3], r[7], r[3]) for r in rows],
-    )
-    conn.commit()
+    # Un cliente que no confirma (hasta la 2.11.0): se le da por entregado.
+    if not confirmar:
+        for r in rows:
+            _apuntar_servido(conn, device_id, r[0], r[7],
+                             r[3] if _con_copia(r[1], r[2]) else None)
+        conn.commit()
 
     return {
         "changes":   changes,
         "total":     len(changes),
         "has_more":  has_more,
+        "por_confirmar": confirmar,
+        # Este servidor junta los bloques de dos aparatos: lo que baja ya trae
+        # lo que este subió, venga de quien venga.
+        "junta":     True,
         "alerts":    [],
         "timestamp": _now_iso(),
         "user_id":   user_id,
     }
+
+
+class Visto(BaseModel):
+    clave: str
+    hash: str
+
+
+class Recibido(BaseModel):
+    device_id: str
+    vistos: List[Visto] = Field(default_factory=list, max_length=5000)
+    # «No quiero nada de lo que me espera» (rechazar los cambios del móvil
+    # desde el escritorio): los temas pendientes se dan por vistos sin
+    # aplicarse. Los bloques los resuelve su push con `sustituye`.
+    rechaza_los_temas: bool = False
+
+
+@sync_router.post("/recibido")
+async def sync_recibido(req: Recibido):
+    """Un aparato confirma lo que ha aplicado de `/sync/pull?confirmar=true`.
+    Desde aquí es su versión: la base de su próxima fusión, y lo que no se le
+    vuelve a mandar."""
+    user_id = _require_user_id(_get_conn(), req.device_id)
+    return await run_in_threadpool(_recibido_de, req, user_id)
+
+
+def _recibido_de(req: Recibido, user_id: str) -> dict:
+    conn = _conexion_para_un_hilo()
+    propia = conn is not _get_conn()
+    try:
+        apuntados = 0
+        for i in range(0, len(req.vistos), _PUSH_POR_TANDA):
+            conn.execute("BEGIN IMMEDIATE")
+            for v in req.vistos[i:i + _PUSH_POR_TANDA]:
+                fila = conn.execute(
+                    "SELECT hash, payload, data_type, item_key FROM sync_items "
+                    "WHERE key = ? AND user_id = ?",
+                    (v.clave, user_id)).fetchone()
+                if fila is None:
+                    continue
+                # Si ha cambiado desde que se le mandó, no se tiene la copia de
+                # lo que aplicó: sin base, su próxima subida se junta entera.
+                copia = (fila[1] if fila[0] == v.hash
+                         and _con_copia(fila[2], fila[3]) else None)
+                _apuntar_seen(conn, req.device_id, v.clave, v.hash, copia)
+                apuntados += 1
+            conn.commit()
+        if req.rechaza_los_temas:
+            apuntados += conn.execute(
+                "INSERT INTO device_seen (device_id, item_key, hash) "
+                f"SELECT ?, si.key, si.hash {_LO_QUE_LE_ESPERA} "
+                f"AND {_POR_TEMA} "
+                "ON CONFLICT(device_id, item_key) "
+                "DO UPDATE SET hash = excluded.hash",
+                (req.device_id, req.device_id, user_id,
+                 req.device_id)).rowcount
+            conn.commit()
+        return {"apuntados": apuntados}
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        if propia:
+            conn.close()
 
 
 # ── PENDING ──────────────────────────────────────────────────
@@ -1502,67 +2168,79 @@ def _pull_con(conn, device_id, user_id, full, type_list, limit, offset):
 async def sync_pending(device_id: str, since: Optional[str] = None):
     """Desglose detallado: añadidos, eliminados, modificados por tipo.
 
-    Multi-tenant: solo cuenta items del MISMO usuario + colectivos.
-    """
-    conn = _get_conn()
-    user_id = _require_user_id(conn, device_id)
+    Multi-tenant: solo cuenta items del MISMO usuario.
 
-    # Items remotos del mismo usuario + colectivos
-    remote_rows = conn.execute(
-        """SELECT si.key, si.data_type, si.item_key, si.payload, si.hash
-           FROM sync_items si
-           WHERE si.last_device_id != ?
-             AND (si.user_id = ? OR si.user_id = '__collective__')""",
-        (device_id, user_id),
-    ).fetchall()
+    En un hilo y sin leer los análisis (desde el 2026-12-25): se pide cada vez
+    que se abre la app, y traía la biblioteca entera de la cuenta DOS veces
+    (la del servidor y la copia de `device_seen`) para decir cuántos temas
+    habían cambiado, con el único proceso de Render parado mientras."""
+    user_id = _require_user_id(_get_conn(), device_id)
+    return await run_in_threadpool(_pendiente_de, device_id, user_id)
 
-    # Pre-cargar device_seen de este dispositivo en UNA query (en vez de un
-    # SELECT por item dentro del loop). Lookup O(1) en memoria.
-    seen_map: dict = {}
-    for ik, h, p in conn.execute(
-        "SELECT item_key, hash, payload FROM device_seen WHERE device_id = ?",
-        (device_id,),
-    ):
-        seen_map[ik] = (h, p)
 
+def _pendiente_de(device_id: str, user_id: str) -> dict:
+    conn = _conexion_para_un_hilo()
+    propia = conn is not _get_conn()
+    try:
+        _rescatar_lo_pisado(conn, device_id, user_id)
+        return _pendiente_con(conn, device_id, user_id)
+    finally:
+        if propia:
+            conn.close()
+
+
+# Lo que le espera a un aparato: lo de su cuenta que escribió otro, o que juntó
+# el servidor, y que no ha visto con ese contenido. El MISMO criterio que
+# `/sync/pull` sin `full`.
+_LO_QUE_LE_ESPERA = """
+    FROM sync_items si
+    LEFT JOIN device_seen ds ON ds.device_id = ? AND ds.item_key = si.key
+    WHERE si.user_id = ?
+      AND (si.last_device_id != ? OR si.fusion = 1)
+      AND ds.hash IS NOT si.hash"""
+
+# Un análisis por tema; el blob `all_analysis` es de antes de la 2.9.3.
+_POR_TEMA = "si.data_type = 'analysis' AND si.item_key != 'all_analysis'"
+
+
+def _pendiente_con(conn: sqlite3.Connection, device_id: str,
+                   user_id: str) -> dict:
+    quien = (device_id, user_id, device_id)
     detail: dict[str, int] = {}
-    total = 0
 
-    for row in remote_rows:
-        key, data_type, item_key, payload_json, item_hash = row
+    def sumar(cambios: Dict[str, int]) -> None:
+        for clave, n in cambios.items():
+            if n > 0:
+                detail[clave] = detail.get(clave, 0) + n
 
-        # Qué versión conoce este dispositivo (de device_seen)
-        seen = seen_map.get(key)
+    # Los análisis por tema, contados en SQL. Uno borrado que este aparato
+    # nunca tuvo no es una novedad para él.
+    for borrado, lo_tenia, n in conn.execute(
+            "SELECT si.deleted, ds.hash IS NOT NULL, COUNT(*) "
+            f"{_LO_QUE_LE_ESPERA} AND {_POR_TEMA} GROUP BY 1, 2", quien):
+        if borrado:
+            sumar({"analysis_removed": n} if lo_tenia else {})
+        else:
+            sumar({"analysis_modified" if lo_tenia else "analysis_initial": n})
 
-        # Si ya conoce este hash exacto → no hay cambio
-        if seen and seen[0] == item_hash:
-            continue
-
+    # Los bloques, con su diferencia de verdad: son como mucho seis, y la copia
+    # de `device_seen` dice qué tenía este aparato.
+    for data_type, remoto, mio in conn.execute(
+            "SELECT si.data_type, si.payload, ds.payload "
+            f"{_LO_QUE_LE_ESPERA} AND NOT ({_POR_TEMA})", quien):
         try:
-            remote_payload = json.loads(payload_json)
-        except (json.JSONDecodeError, TypeError, KeyError):
+            remoto = json.loads(remoto)
+        except (json.JSONDecodeError, TypeError):
             continue
+        mi_payload = None
+        try:
+            mi_payload = json.loads(mio) if mio else None
+        except (json.JSONDecodeError, TypeError):
+            pass
+        sumar(_compute_detail(data_type, mi_payload, remoto,
+                              is_initial=mi_payload is None))
 
-        # Si tiene payload guardado en device_seen → diff real
-        # Si no tiene nada → initial (primera vez que ve este tipo)
-        my_payload = None
-        is_initial = True
-        if seen and seen[1]:
-            try:
-                my_payload = json.loads(seen[1])
-                is_initial = False
-            except (json.JSONDecodeError, TypeError, KeyError):
-                pass  # TODO: handle specifically
-
-        changes = _compute_detail(
-            data_type, my_payload, remote_payload,
-            is_initial=is_initial,
-        )
-        for change_key, count in changes.items():
-            if count > 0:
-                detail[change_key] = detail.get(change_key, 0) + count
-                total += count
-
+    total = sum(detail.values())
     return {
         "total":       total,
         "summary":     detail,
@@ -1570,7 +2248,42 @@ async def sync_pending(device_id: str, since: Optional[str] = None):
     }
 
 
-# ── COMPUTE DETAIL (con fix v5) ─────────────────────────────
+# ── COMPUTE DETAIL ───────────────────────────────────────────
+
+# Dónde lleva cada bloque sus cosas.
+_CAMPO_DEL_BLOQUE = {
+    "analysis": "tracks",
+    "session": "sessions",
+    "favorite": "ids",
+    "folder": "folders",
+    "collection": "collections",
+    "override": "overrides",
+    "cue": "cues",
+}
+
+
+def _cosas_de(data_type: str, payload) -> Optional[Dict[Any, Any]]:
+    """{id: cosa} de un bloque, o None si no tiene la forma que se espera."""
+    campo = _CAMPO_DEL_BLOQUE.get(data_type)
+    if campo is None or not isinstance(payload, dict):
+        return None
+    v = payload.get(campo) or []
+    if isinstance(v, dict):
+        cosas = dict(v)
+    elif isinstance(v, list):
+        cosas = {(x.get("id") or x.get("name") or i)
+                 if isinstance(x, dict) else x: x for i, x in enumerate(v)}
+    else:
+        return None
+    if data_type == "folder":
+        # Mover un tema de carpeta también es cambiarla.
+        temas: Dict[Any, List] = {}
+        for tema, carpetas in (payload.get("track_folders") or {}).items():
+            for c in carpetas or []:
+                temas.setdefault(c, []).append(tema)
+        cosas = {k: [c, sorted(temas.get(k, []))] for k, c in cosas.items()}
+    return cosas
+
 
 def _compute_detail(
     data_type: str,
@@ -1580,132 +2293,28 @@ def _compute_detail(
 ) -> dict[str, int]:
     """Calcula añadidos/eliminados/modificados entre local y remoto.
 
-    Si is_initial=True, el dispositivo nunca subió este tipo,
-    así que no podemos hacer diff real. Usamos categoría "_initial"
-    para que el diálogo Flutter muestre "Sincronización inicial"
-    en vez de mentir con "X añadidos".
+    Si is_initial=True, el dispositivo nunca subió este tipo, así que no se
+    puede hacer un diff de verdad: va como `_initial`, para que el diálogo de
+    la app diga «Sincronización inicial» en vez de «X añadidos».
     """
-    result: dict[str, int] = {}
-
     if remote_payload is None:
-        return result
-    if not isinstance(remote_payload, dict):
-        result[f"{data_type}_modified"] = 1
-        return result
-
-    # ── Dispositivo sin datos de este tipo → initial ──
+        return {}
+    remotas = _cosas_de(data_type, remote_payload)
     if is_initial:
-        count = _count_items_in(data_type, remote_payload)
-        if count > 0:
-            result[f"{data_type}_initial"] = count
-        return result
-
-    if not isinstance(local_payload, dict):
-        result[f"{data_type}_modified"] = 1
-        return result
-
-    # ── Diff real por tipo ──
-    if data_type == "analysis":
-        # Items per-track (2.9.3): el payload es UN análisis (clave 'track'),
-        # no el blob {tracks:{...}}. Contar como una unidad modificada. Sin
-        # esto, la lógica de blob de abajo daría 0 y el contador mentiría.
-        if "tracks" not in remote_payload:
-            if _payload_hash(local_payload) != _payload_hash(remote_payload):
-                result["analysis_modified"] = 1
-            return result
-        local_keys = set((local_payload.get("tracks") or {}).keys())
-        remote_keys = set((remote_payload.get("tracks") or {}).keys())
-        added = len(remote_keys - local_keys)
-        removed = len(local_keys - remote_keys)
-        common = local_keys & remote_keys
-        modified = 0
-        for k in common:
-            lh = _payload_hash((local_payload.get("tracks") or {})[k])
-            rh = _payload_hash((remote_payload.get("tracks") or {})[k])
-            if lh != rh:
-                modified += 1
-        if added: result["analysis_added"] = added
-        if removed: result["analysis_removed"] = removed
-        if modified: result["analysis_modified"] = modified
-
-    elif data_type == "session":
-        local_s = local_payload.get("sessions") or []
-        remote_s = remote_payload.get("sessions") or []
-        local_names = {s.get("name", s.get("id", "")) for s in local_s if isinstance(s, dict)}
-        remote_names = {s.get("name", s.get("id", "")) for s in remote_s if isinstance(s, dict)}
-        added = len(remote_names - local_names)
-        removed = len(local_names - remote_names)
-        modified = 0
-        for name in (local_names & remote_names):
-            l_item = next((s for s in local_s if isinstance(s, dict) and s.get("name", s.get("id")) == name), None)
-            r_item = next((s for s in remote_s if isinstance(s, dict) and s.get("name", s.get("id")) == name), None)
-            if l_item and r_item and _payload_hash(l_item) != _payload_hash(r_item):
-                modified += 1
-        if added: result["session_added"] = added
-        if removed: result["session_removed"] = removed
-        if modified: result["session_modified"] = modified
-
-    elif data_type == "favorite":
-        local_ids = set(local_payload.get("ids") or [])
-        remote_ids = set(remote_payload.get("ids") or [])
-        added = len(remote_ids - local_ids)
-        removed = len(local_ids - remote_ids)
-        if added: result["favorite_added"] = added
-        if removed: result["favorite_removed"] = removed
-
-    elif data_type == "folder":
-        local_f = local_payload.get("folders") or []
-        remote_f = remote_payload.get("folders") or []
-        local_ids = {f.get("id", "") for f in local_f if isinstance(f, dict)}
-        remote_ids = {f.get("id", "") for f in remote_f if isinstance(f, dict)}
-        added = len(remote_ids - local_ids)
-        removed = len(local_ids - remote_ids)
-        if added: result["folder_added"] = added
-        if removed: result["folder_removed"] = removed
-
-    elif data_type == "collection":
-        local_c = local_payload.get("collections") or []
-        remote_c = remote_payload.get("collections") or []
-        local_ids = {c.get("id", c.get("name", "")) for c in local_c if isinstance(c, dict)}
-        remote_ids = {c.get("id", c.get("name", "")) for c in remote_c if isinstance(c, dict)}
-        added = len(remote_ids - local_ids)
-        removed = len(local_ids - remote_ids)
-        if added: result["collection_added"] = added
-        if removed: result["collection_removed"] = removed
-
-    elif data_type == "override":
-        local_keys = set((local_payload.get("overrides") or {}).keys())
-        remote_keys = set((remote_payload.get("overrides") or {}).keys())
-        added = len(remote_keys - local_keys)
-        removed = len(local_keys - remote_keys)
-        modified = 0
-        for k in (local_keys & remote_keys):
-            lh = _payload_hash((local_payload.get("overrides") or {})[k])
-            rh = _payload_hash((remote_payload.get("overrides") or {})[k])
-            if lh != rh:
-                modified += 1
-        if added: result["override_added"] = added
-        if removed: result["override_removed"] = removed
-        if modified: result["override_modified"] = modified
-
-    else:
-        result[f"{data_type}_modified"] = 1
-
-    return result
-
-
-def _count_items_in(data_type: str, payload) -> int:
-    if not isinstance(payload, dict):
-        return 1
-    mapping = {
-        "analysis": "tracks", "session": "sessions", "favorite": "ids",
-        "folder": "folders", "collection": "collections", "override": "overrides",
+        n = 1 if remotas is None else len(remotas)
+        return {f"{data_type}_initial": n} if n else {}
+    mias = _cosas_de(data_type, local_payload)
+    if remotas is None or mias is None:
+        return {f"{data_type}_modified": 1}
+    cuentas = {
+        "added": len(remotas.keys() - mias.keys()),
+        "removed": len(mias.keys() - remotas.keys()),
+        "modified": sum(
+            1 for k in remotas.keys() & mias.keys()
+            if remotas[k] != mias[k]
+            and _payload_hash(remotas[k]) != _payload_hash(mias[k])),
     }
-    key = mapping.get(data_type)
-    if key and key in payload:
-        v = payload[key]
-        return len(v) if isinstance(v, (dict, list)) else 1
-    return 1
+    return {f"{data_type}_{que}": n for que, n in cuentas.items() if n}
 
 
 # ── STATUS ───────────────────────────────────────────────────
@@ -1795,57 +2404,88 @@ async def sync_publish(req: PublishLibraryRequest):
             ),
         )
 
-    conn = _get_conn()
-    user_id = _require_user_id(conn, req.device_id)
+    user_id = _require_user_id(_get_conn(), req.device_id)
+    # En un hilo desde el 2026-12-25: con apply, cada tema que sobraba recorría
+    # `device_seen` ENTERA (se borraba por `item_key`, que no tiene índice), y
+    # Render no atendía a nadie mientras.
+    return await run_in_threadpool(_publicar_de, req, user_id)
 
+
+def _publicar_de(req: PublishLibraryRequest, user_id: str) -> dict:
+    conn = _conexion_para_un_hilo()
+    propia = conn is not _get_conn()
+    try:
+        return _publicar_con(conn, req, user_id)
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        if propia:
+            conn.close()
+
+
+def _publicar_con(conn: sqlite3.Connection, req: PublishLibraryRequest,
+                  user_id: str) -> dict:
     declarados = set(req.track_ids)
 
     # Candidatos: los análisis vivos de ESTE usuario. Los colectivos no entran
     # (no son suyos) y `all_analysis` tampoco (ver docstring).
-    sobrantes = []
-    for item_key, in conn.execute(
-        "SELECT item_key FROM sync_items "
-        " WHERE user_id = ? AND data_type = 'analysis' AND deleted = 0",
-        (user_id,),
-    ):
-        if item_key == "all_analysis":
-            continue
-        if item_key not in declarados:
-            sobrantes.append(item_key)
+    sobrantes = [
+        (key, item_key) for key, item_key in conn.execute(
+            "SELECT key, item_key FROM sync_items "
+            " WHERE user_id = ? AND data_type = 'analysis' AND deleted = 0 "
+            "   AND item_key != 'all_analysis'", (user_id,))
+        if item_key not in declarados]
 
     if not req.apply:
         return {
             "would_delete": len(sobrantes),
             "declared": len(declarados),
-            "sample": sobrantes[:20],
+            "sample": [t for _, t in sobrantes[:20]],
             "applied": False,
         }
 
     now = _now_iso()
-    payload_json = json.dumps({})
-    borrados = 0
-    for item_key in sobrantes:
-        key = f"{user_id}|analysis|{item_key}"
-        # Se marca borrado y se sella con el device que publica, para que el
-        # filtro anti-eco del pull se lo entregue a TODOS los demás.
-        conn.execute(
+    vacio, su_hash = json.dumps({}), _payload_hash({})
+    for i in range(0, len(sobrantes), _PUSH_POR_TANDA):
+        conn.execute("BEGIN IMMEDIATE")
+        # Borrado y sellado con el aparato que publica, para que el filtro del
+        # eco se lo entregue a TODOS los demás. Su `device_seen` se queda como
+        # está: el hash ya no coincide (así les llega), y es lo que dice que
+        # ese tema lo tenían (`/sync/pending`) y que no lo resuciten.
+        conn.executemany(
             "UPDATE sync_items "
             "   SET deleted = 1, payload = ?, updated_at = ?, "
             "       last_device_id = ?, device_type = ?, hash = ? "
             " WHERE key = ?",
-            (payload_json, now, req.device_id, req.device_type,
-             _payload_hash({}), key),
-        )
-        # Sin esto, el dispositivo que publica se guarda su propio borrado como
-        # "ya visto" con el hash viejo y podría reenviárselo a sí mismo.
-        conn.execute("DELETE FROM device_seen WHERE item_key = ?", (key,))
-        borrados += 1
+            [(vacio, now, req.device_id, req.device_type, su_hash, key)
+             for key, _ in sobrantes[i:i + _PUSH_POR_TANDA]])
+        conn.commit()
 
+    # Y su organización, tal cual: publicar es «la buena es ESTA». La app sube
+    # los seis bloques justo antes, y ese push los JUNTA con los de los demás.
+    conn.execute("BEGIN IMMEDIATE")
+    organizacion = 0
+    for bloque, tipo in _TIPO_DEL_BLOQUE.items():
+        key = f"{user_id}|{tipo}|{bloque}"
+        lo_suyo = conn.execute(
+            "SELECT payload, hash FROM device_seen WHERE device_id = ? "
+            "AND item_key = ? AND payload IS NOT NULL AND antes IS NULL",
+            (req.device_id, key)).fetchone()
+        hay = conn.execute("SELECT hash, deleted FROM sync_items "
+                           "WHERE key = ?", (key,)).fetchone()
+        if lo_suyo is None or hay == (lo_suyo[1], 0):
+            continue
+        conn.execute(_UPSERT_ITEM, (
+            key, tipo, bloque, lo_suyo[0], 0, now, req.device_id,
+            req.device_type, lo_suyo[1], user_id, 2))
+        organizacion += 1
     conn.commit()
     return {
-        "would_delete": borrados,
+        "would_delete": len(sobrantes),
         "declared": len(declarados),
         "applied": True,
+        "organizacion": organizacion,
         "timestamp": now,
     }
 
@@ -2673,18 +3313,9 @@ async def admin_device_diagnosis(device_id: str):
         (device_id,),
     ).fetchone()
 
-    # Lo que le espera: items de su usuario (o colectivos) que no ha visto, o
-    # que ha visto con OTRO hash. El mismo criterio que /sync/pull, contado.
-    pending = conn.execute(
-        """SELECT COUNT(*)
-           FROM sync_items si
-           LEFT JOIN device_seen ds
-                  ON ds.device_id = ? AND ds.item_key = si.key
-           WHERE si.last_device_id != ?
-             AND (si.user_id = ? OR si.user_id = '__collective__')
-             AND (ds.hash IS NULL OR ds.hash != si.hash)""",
-        (device_id, device_id, user_id),
-    ).fetchone()[0]
+    # Lo que le espera, con el mismo criterio que /sync/pull, contado.
+    pending = conn.execute(f"SELECT COUNT(*) {_LO_QUE_LE_ESPERA}",
+                           (device_id, user_id, device_id)).fetchone()[0]
 
     siblings = []
     for d in conn.execute(

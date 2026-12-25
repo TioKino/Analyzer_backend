@@ -12,7 +12,7 @@ Hasta ese día:
 
 Una pasada al arrancar y luego una al día, en un hilo. Cada parte es
 best-effort por separado y deja SIEMPRE su línea, también con 0:
-`[Copias] …`, `[Caducidad] …`, `[Errores] …`.
+`[Copias] …`, `[Caducidad] …`, `[Errores] …`, `[Sync] …`.
 
 Las copias van en el MISMO disco (`/data/copias`): protegen de una base de
 datos estropeada (una migración mala, un borrado de más), no de perder el
@@ -132,10 +132,23 @@ def caducar_cuentas(
 
 
 def pasada(bases: Dict[str, str], dir_copias: str, db,
-           sin_ver_desde, caducar) -> Dict[str, object]:
+           sin_ver_desde, caducar,
+           del_sync: Optional[Dict[str, Callable[[], int]]] = None
+           ) -> Dict[str, object]:
     """Una pasada entera. Cada parte por su lado: si una falla, las demás
-    siguen. Devuelve lo que hizo, para los tests."""
+    siguen. Devuelve lo que hizo, para los tests.
+
+    [del_sync]: los arreglos de sync.db (`{qué: función}`), los primeros: son
+    lo que evita que un aparato se baje un bloque que no es el suyo, y la
+    copia semanal sale ya sin lo que sobra."""
     r: Dict[str, object] = {}
+    for que, hacer in (del_sync or {}).items():
+        try:
+            r[que] = hacer()
+            logger.info(f"[Sync] {que}: {r[que]}")
+        except Exception as e:  # noqa: BLE001
+            r[f"{que}_error"] = str(e)
+            logger.error(f"[Sync] {que} falló: {e}")
     try:
         if toca_copia(dir_copias):
             hecho = hacer_copia(bases, dir_copias)
@@ -170,7 +183,9 @@ def pasada(bases: Dict[str, str], dir_copias: str, db,
 
 
 def arrancar(bases: Dict[str, str], dir_copias: str, db,
-             sin_ver_desde, caducar, primera_tras_s: int = 300) -> None:
+             sin_ver_desde, caducar,
+             del_sync: Optional[Dict[str, Callable[[], int]]] = None,
+             primera_tras_s: int = 300) -> None:
     """La pasada a los 5 minutos del arranque (que no compita con él) y luego
     una al día, en un hilo que no frena el cierre."""
     def bucle():
@@ -178,7 +193,7 @@ def arrancar(bases: Dict[str, str], dir_copias: str, db,
         evento = threading.Event()
         while True:
             evento.wait(espera)
-            pasada(bases, dir_copias, db, sin_ver_desde, caducar)
+            pasada(bases, dir_copias, db, sin_ver_desde, caducar, del_sync)
             espera = 24 * 3600
 
     threading.Thread(target=bucle, name="mantenimiento", daemon=True).start()
