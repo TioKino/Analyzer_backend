@@ -26,6 +26,7 @@ import os
 import random
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 try:  # Pillow solo hace falta para reducir; sin él, todo sigue como antes.
@@ -92,10 +93,22 @@ def guardar(carpeta: str, huella: str, datos: bytes,
         ext = ext_original
     nombre = f"{huella}.{ext}"
     ruta = os.path.join(carpeta, nombre)
-    tmp = ruta + '.tmp'
-    with open(tmp, 'wb') as f:
-        f.write(datos)
-    os.replace(tmp, ruta)
+    # Un temporal PROPIO por escritura: con `ruta + '.tmp'` dos subidas de la
+    # misma portada a la vez escribían el mismo temporal, la primera lo
+    # renombraba y la segunda reventaba en `os.replace` (FileNotFoundError
+    # en `/artwork/upload`, panel, 2026-12-19). Sigue acabando en `.tmp`, que
+    # es lo que la limpieza reconoce como resto de una escritura a medias.
+    tmp = f"{ruta}.{uuid.uuid4().hex[:12]}.tmp"
+    try:
+        with open(tmp, 'wb') as f:
+            f.write(datos)
+        os.replace(tmp, ruta)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     for otra in _EXTS:
         if otra != ext:
             vieja = os.path.join(carpeta, f"{huella}.{otra}")
