@@ -130,3 +130,39 @@ def test_las_portadas_de_verdad_se_siguen_abriendo():
     for formato in ('JPEG', 'PNG', 'WEBP'):
         datos = _imagen(1500, formato)
         assert portadas.reducir(datos) is not None, formato
+
+
+def test_dos_subidas_de_la_misma_portada_a_la_vez_no_revientan(tmp_path):
+    """Con un temporal fijo (`<huella>.jpg.tmp`) la segunda escritura se
+    quedaba sin fichero que renombrar: FileNotFoundError en /artwork/upload
+    (panel, 2026-12-19). Cada escritura lleva el suyo, y no deja restos."""
+    import threading
+
+    datos = b'\xff\xd8\xff\xe0' + b'x' * 2000  # empieza como JPEG; Pillow no lo abre
+    errores = []
+    barrera = threading.Barrier(8)
+
+    def subir():
+        try:
+            barrera.wait()
+            for _ in range(20):
+                portadas.guardar(str(tmp_path), 'ab' * 16, datos, 'jpg',
+                                 reducida=None)
+        except Exception as e:  # noqa: BLE001
+            errores.append(e)
+
+    hilos = [threading.Thread(target=subir) for _ in range(8)]
+    for h in hilos:
+        h.start()
+    for h in hilos:
+        h.join()
+    assert errores == []
+    assert sorted(os.listdir(tmp_path)) == ['ab' * 16 + '.jpg']
+
+
+def test_el_temporal_sigue_acabando_en_tmp():
+    """La limpieza reconoce lo que se quedó a medias por el `.tmp` final."""
+    import inspect
+    src = inspect.getsource(portadas.guardar)
+    assert "tmp = ruta + '.tmp'" not in src
+    assert '.tmp"' in src
