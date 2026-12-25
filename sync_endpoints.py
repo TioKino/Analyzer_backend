@@ -1444,6 +1444,11 @@ class PushRequest(BaseModel):
     # a los del servidor en vez de juntarse con ellos (rechazar los cambios del
     # móvil desde el escritorio). Un cliente anterior al 2026-12-25 no lo manda.
     sustituye: bool = False
+    # «Lo que me falta no lo he borrado»: un aparato que perdió sus datos (un
+    # borrado total, que es solo local) y vuelve. Lo último que tuvo sigue
+    # apuntado aquí, y contra eso todo lo que ya no tiene pasaría por borrado
+    # en los demás. Se junta todo lo de los dos.
+    sin_base: bool = False
 
 
 # ── PUSH ─────────────────────────────────────────────────────
@@ -1692,7 +1697,8 @@ def _push_con(conn: sqlite3.Connection, req: PushRequest,
     _ha_subido(conn, req.device_id, no_le_llego)
 
     return {"synced": synced, "skipped": skipped, "conflicts": [],
-            "fusionados": fusionados, "timestamp": now, "user_id": user_id}
+            "fusionados": fusionados, "junta": True, "timestamp": now,
+            "user_id": user_id}
 
 
 def _borrado_por_el_pc(fila, visto, req: PushRequest) -> bool:
@@ -1767,7 +1773,9 @@ def _decidir(conn, req: PushRequest, user_id: str, change: SyncChange,
         return _Plan("igual", None, None, lo_suyo)
     try:
         suyo = json.loads(fila[2])
-        base, lo_que_tenia, perdido = _base_de(req, change, fila, visto)
+        base, lo_que_tenia, perdido = (
+            (None, None, False) if req.sin_base
+            else _base_de(req, change, fila, visto))
         if base is not None and fusion.igual(base, change.payload):
             # Lo mismo que ya tenía: no dice nada nuevo, y lo del servidor sí.
             return _Plan("igual", None, None, lo_que_tenia, perdido)
@@ -2245,6 +2253,10 @@ def _pendiente_con(conn: sqlite3.Connection, device_id: str,
         "total":       total,
         "summary":     detail,
         "has_pending": total > 0,
+        # Lo que la app mira antes de sincronizar: con un servidor que junta,
+        # sube primero sus bloques; con uno de antes, baja primero, porque allí
+        # subir es sustituir lo de los demás.
+        "junta":       True,
     }
 
 

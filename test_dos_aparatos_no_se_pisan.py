@@ -108,6 +108,24 @@ class App:
         else:
             self.temas[k] = c["payload"]
 
+    def baja_todo(self):
+        """«Restaurar desde la nube» en la app nueva: la cuenta entera, con
+        `offset` de cursor, y lo suyo también se lo aplica (ya va junto con lo
+        que acaba de subir)."""
+        visto = 0
+        while True:
+            r = self.c.get(f"/sync/pull/{self.id}?confirmar=true&full=true"
+                           f"&limit=3&offset={visto}").json()
+            for c in r["changes"]:
+                self._aplica({**c, "last_device_id": None})
+            visto += len(r["changes"])
+            self.c.post("/sync/recibido", json={
+                "device_id": self.id, "vistos": [
+                    {"clave": c["clave"], "hash": c["hash"]}
+                    for c in r["changes"]]})
+            if not r["has_more"]:
+                return
+
     def baja(self, llega=True, query=""):
         if self.vieja:
             r = self.c.get(f"/sync/pull/{self.id}{query}").json()
@@ -550,6 +568,64 @@ def test_rechazar_los_cambios_del_movil(client):
     assert pc.baja() == []
     movil.sincroniza()
     assert movil.bloques["all_favorites"] == favs("t1")
+
+
+# ── Un aparato que perdió lo suyo y vuelve ───────────────────
+
+
+def test_volver_de_un_borrado_total_no_borra_a_los_demas(client):
+    """El borrado total es solo de ese aparato. Antes de recuperar lo de la
+    nube, el DJ importa una carpeta: lo que sube no lleva nada de lo de antes,
+    y el servidor sabe que ese aparato lo tuvo."""
+    pc, movil = (App(client, "windows", vieja=False),
+                 App(client, "ios", vieja=False))
+    vincula(pc, movil)
+    pc.pon(favorites=favs("t1", "t2"), cues=cues(cue("a")),
+           folders=carpetas(carpeta("vieja"), temas={"t1": ["vieja"]}),
+           sessions=sesiones(sesion("s", "t1")))
+    pc.analiza("t1", "t2").cierra()
+    movil.sincroniza()
+    antes = copy.deepcopy(movil.bloques)
+
+    pc.bloques, pc.temas = {}, {}
+    pc.pon(folders=carpetas(carpeta("nueva")), favorites=favs())
+    # Lo que hace la app al reanudar: sube lo que tenga ALGO, dice que lo que
+    # falta no es un borrado, y se baja la cuenta entera.
+    pc._push([b for b in pc._los_bloques() if b[1] != "all_favorites"],
+             sin_base=True)
+    pc.baja_todo()
+
+    assert set(ids(pc.bloques["all_folders"], "folders")) == {"vieja", "nueva"}
+    for k in ("all_favorites", "all_cues", "all_sessions"):
+        assert pc.bloques[k] == antes[k]
+    assert set(pc.temas) == {"t1", "t2"}
+
+    # Y desde ahí es uno más: lo que quita, lo quita.
+    pc.pon(favorites=favs("t2")).cierra()
+    movil.sincroniza()
+    assert movil.bloques == pc.bloques
+    assert movil.bloques["all_favorites"] == favs("t2")
+
+
+def test_sin_decirlo_si_que_se_toma_por_un_borrado(client):
+    """Lo que evita `sin_base`: con la base de siempre, lo que falta es que se
+    ha quitado, que es lo normal en un aparato que no ha perdido nada."""
+    pc, movil = App(client, "windows"), App(client, "ios")
+    vincula(pc, movil)
+    pc.pon(folders=carpetas(carpeta("vieja"))).cierra()
+    movil.sincroniza()
+    pc.pon(folders=carpetas(carpeta("nueva"))).cierra()
+    movil.sincroniza()
+    assert ids(movil.bloques["all_folders"], "folders") == ["nueva"]
+
+
+def test_el_servidor_dice_que_junta(client):
+    """La app lo mira antes de sincronizar: con un servidor de antes no puede
+    subir primero, porque allí subir es sustituir lo de los demás."""
+    pc = App(client, "windows")
+    assert client.get(f"/sync/pending/{pc.id}").json()["junta"] is True
+    assert client.get(f"/sync/pull/{pc.id}").json()["junta"] is True
+    assert pc.pon(favorites=favs("t1")).cierra()["junta"] is True
 
 
 # ── Lo que ya estaba roto cuando llegó esto ──────────────────
