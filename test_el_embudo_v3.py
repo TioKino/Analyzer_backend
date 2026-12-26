@@ -170,6 +170,13 @@ def test_hechos_del_evento_lee_ok_del_escritorio_y_total_del_movil():
         'import_completed', {'total': 2}, '2026-11-01', '2026-11-01')
     assert 'import_con_temas' not in embudo.hechos_del_evento(
         'import_completed', {'ok': 0}, '2026-11-01', '2026-11-01')
+    # El móvil nuevo manda los dos: 4 ficheros y ninguno entró.
+    assert 'import_con_temas' not in embudo.hechos_del_evento(
+        'import_completed', {'total': 4, 'ok': 0, 'errors': 4},
+        '2026-11-01', '2026-11-01')
+    assert embudo.temas_que_entraron({'total': 4, 'ok': 3}) == 3
+    assert embudo.temas_que_entraron({'total': 4}) == 4
+    assert embudo.temas_que_entraron({'ok': 'x'}) == 0
 
 
 # ============================================================================

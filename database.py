@@ -2147,13 +2147,13 @@ class AnalysisDB:
         natural a pagar aunque abra una vez al mes. Diez que abrieron y se
         fueron no valen nada. Esta metrica separa a unos de otros.
 
-        Suma los tracks de los eventos `import_completed` por device. El props
-        es JSON: desktop manda {'ok': N, ...} y movil {'total': N, ...}, asi
-        que se aceptan ambas claves.
+        Suma los tracks de los eventos `import_completed` por device: los que
+        ENTRARON (`embudo.temas_que_entraron`, la misma regla del embudo).
 
         Devuelve devices_with_imports, total_tracks, median/max por device y
         `buckets` (cuantos superan 100 / 500 / 1000 tracks). Best-effort: {}
         si la tabla no existe."""
+        import embudo as _embudo
         conn = self._open_conn()
         try:
             c = conn.cursor()
@@ -2167,10 +2167,7 @@ class AnalysisDB:
                 raw = row['props']
                 if raw:
                     try:
-                        data = json.loads(raw)
-                        # desktop: 'ok' (los que entraron de verdad).
-                        # movil: 'total' (ficheros del import).
-                        n = int(data.get('ok') or data.get('total') or 0)
+                        n = _embudo.temas_que_entraron(json.loads(raw))
                     except (ValueError, TypeError, AttributeError):
                         n = 0
                 if n > 0:
