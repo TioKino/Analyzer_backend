@@ -373,6 +373,44 @@ def test_lo_que_se_deja_sin_confirmar_no_para_las_paginas(client):
     assert movil.pendiente() == {"favorite_initial": 1}
 
 
+@pytest.mark.parametrize("cambia", [False, True])
+def test_confirmar_tarde_dice_lo_que_tenia_entonces(client, cambia):
+    """El «recibido» de un bloque se corta y la app lo repite antes de su
+    siguiente subida. Si entretanto otro aparato ha quitado algo, no vuelve."""
+    pc, movil = (App(client, "windows", vieja=False),
+                 App(client, "ios", vieja=False))
+    pc.pon(favorites=favs("a", "b"))
+    pc.sincroniza()
+    vincula(pc, movil)
+    llega = client.get(f"/sync/pull/{movil.id}?confirmar=true").json()
+    for c in llega["changes"]:
+        movil._aplica(c)
+    assert movil.bloques["all_favorites"] == {"ids": ["a", "b"]}
+    if cambia:
+        pc.pon(favorites=favs("a"))
+        pc.sincroniza()
+
+    recibido = {"device_id": movil.id, "vistos": [
+        {"clave": c["clave"], "hash": c["hash"]} for c in llega["changes"]]}
+    assert client.post("/sync/recibido", json=recibido).status_code == 200
+    movil.pon(favorites=favs("a", "b", "c"))
+    movil.sincroniza()
+    pc.sincroniza()
+
+    quedan = {"a", "c"} if cambia else {"a", "b", "c"}
+    assert set(pc.bloques["all_favorites"]["ids"]) == quedan
+    assert set(movil.bloques["all_favorites"]["ids"]) == quedan
+    # Y repetirla otra vez, ya vieja, no echa nada atrás.
+    client.post("/sync/recibido", json=recibido)
+    movil.pon(favorites=favs("a"))
+    movil.sincroniza()
+    pc.sincroniza()
+    assert pc.bloques["all_favorites"] == {"ids": ["a"]}
+    assert se._get_conn().execute(
+        "SELECT device_id, item_key FROM bloques_servidos "
+        "WHERE device_id IN (?, ?)", (pc.id, movil.id)).fetchall() == []
+
+
 def test_confirmar_lo_de_otra_cuenta_no_hace_nada(client):
     pc, otro = App(client, "windows"), App(client, "windows")
     pc.pon(favorites=favs("t1")).cierra()

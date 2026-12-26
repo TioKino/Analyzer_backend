@@ -6779,8 +6779,9 @@ async def reset_database(
         # ── Wipe sync DB ──
         sync_db_path = os.environ.get("SYNC_DB_PATH", "/data/sync.db")
         sync_tables = (
-            "sync_items", "device_seen", "users", "user_devices",
-            "link_codes", "detected_tracks_sync", "listen_sets_sync",
+            "sync_items", "device_seen", "bloques_servidos", "users",
+            "user_devices", "link_codes", "detected_tracks_sync",
+            "listen_sets_sync",
         )
         cleared_sync = []
         sync_cleared = False

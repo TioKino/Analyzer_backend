@@ -277,6 +277,8 @@ def caducar_cuenta(user_id: str, aparatos: List[str]) -> Dict[str, int]:
             n["device_seen"] = conn.execute(
                 f"DELETE FROM device_seen WHERE device_id IN ({marcas})",
                 aparatos).rowcount
+            conn.execute(f"DELETE FROM bloques_servidos "
+                         f"WHERE device_id IN ({marcas})", aparatos)
             for tabla in ("detected_tracks_sync", "listen_sets_sync"):
                 n[tabla] = conn.execute(
                     f"DELETE FROM {tabla} WHERE user_id = ? "
@@ -374,6 +376,17 @@ def _init_tables(conn: sqlite3.Connection):
             payload   TEXT,
             PRIMARY KEY (device_id, item_key)
         );
+
+        -- El bloque que se le ha mandado a un aparato y que aún no ha
+        -- confirmado. Es lo que tendrá cuando lo confirme, aunque para
+        -- entonces otro aparato lo haya cambiado (`_recibido_de`).
+        CREATE TABLE IF NOT EXISTS bloques_servidos (
+            device_id TEXT NOT NULL,
+            item_key  TEXT NOT NULL,
+            hash      TEXT NOT NULL,
+            payload   TEXT NOT NULL,
+            PRIMARY KEY (device_id, item_key)
+        ) WITHOUT ROWID;
 
         -- v6.0: Multi-tenant tables
         CREATE TABLE IF NOT EXISTS users (
@@ -1031,6 +1044,8 @@ def _llevar_a_la_cuenta(conn: sqlite3.Connection, user_id: str, filas,
                 "SET item_key = ? WHERE device_id = ? AND item_key = ?",
                 (buena, a, key))
             conn.execute("DELETE FROM device_seen "
+                         "WHERE device_id = ? AND item_key = ?", (a, key))
+            conn.execute("DELETE FROM bloques_servidos "
                          "WHERE device_id = ? AND item_key = ?", (a, key))
     return n
 
@@ -2163,6 +2178,12 @@ def _pull_con(conn, device_id, user_id, full, type_list, limit, offset,
             _apuntar_servido(conn, device_id, r[0], r[7],
                              r[3] if _con_copia(r[1], r[2]) else None)
         conn.commit()
+    elif bloques := [(device_id, r[0], r[7], r[3]) for r in rows
+                     if _TIPO_DEL_BLOQUE.get(r[2]) == r[1] and not r[4]]:
+        conn.executemany("INSERT OR REPLACE INTO bloques_servidos "
+                         "(device_id, item_key, hash, payload) "
+                         "VALUES (?, ?, ?, ?)", bloques)
+        conn.commit()
 
     return {
         "changes":   changes,
@@ -2201,6 +2222,18 @@ async def sync_recibido(req: Recibido):
     return await run_in_threadpool(_recibido_de, req, user_id)
 
 
+def _lo_servido(conn: sqlite3.Connection, device_id: str,
+                v: Visto) -> Optional[str]:
+    """La copia del bloque que [device_id] confirma, que deja de guardarse
+    aparte."""
+    clave = (device_id, v.clave, v.hash)
+    donde = "WHERE device_id = ? AND item_key = ? AND hash = ?"
+    fila = conn.execute(
+        f"SELECT payload FROM bloques_servidos {donde}", clave).fetchone()
+    conn.execute(f"DELETE FROM bloques_servidos {donde}", clave)
+    return fila[0] if fila else None
+
+
 def _recibido_de(req: Recibido, user_id: str) -> dict:
     conn = _conexion_para_un_hilo()
     propia = conn is not _get_conn()
@@ -2215,10 +2248,22 @@ def _recibido_de(req: Recibido, user_id: str) -> dict:
                     (v.clave, user_id)).fetchone()
                 if fila is None:
                     continue
-                # Si ha cambiado desde que se le mandó, no se tiene la copia de
-                # lo que aplicó: sin base, su próxima subida se junta entera.
-                copia = (fila[1] if fila[0] == v.hash
-                         and _con_copia(fila[2], fila[3]) else None)
+                copia = None
+                if _con_copia(fila[2], fila[3]):
+                    # La base es lo que se le mandó, no lo que haya ahora: la
+                    # confirmación puede llegar mucho después (se cortó, y la
+                    # app la repite) con el bloque cambiado por otro aparato.
+                    copia = _lo_servido(conn, req.device_id, v)
+                    if copia is None and fila[0] == v.hash:
+                        copia = fila[1]
+                    if copia is None:
+                        # No se sabe qué es. Su base sigue siendo la de antes,
+                        # pero lo que tiene ya no es aquello.
+                        conn.execute(
+                            "UPDATE device_seen SET hash = ? "
+                            "WHERE device_id = ? AND item_key = ?",
+                            (v.hash, req.device_id, v.clave))
+                        continue
                 _apuntar_seen(conn, req.device_id, v.clave, v.hash, copia)
                 apuntados += 1
             conn.commit()
@@ -2606,11 +2651,14 @@ async def sync_clear(request: Request, device_id: Optional[str] = None):
     if device_id:
         conn.execute("DELETE FROM sync_items WHERE last_device_id = ?", (device_id,))
         conn.execute("DELETE FROM device_seen WHERE device_id = ?", (device_id,))
+        conn.execute("DELETE FROM bloques_servidos WHERE device_id = ?",
+                     (device_id,))
         conn.commit()
         return {"cleared": True, "scope": f"device:{device_id}"}
 
     conn.execute("DELETE FROM sync_items")
     conn.execute("DELETE FROM device_seen")
+    conn.execute("DELETE FROM bloques_servidos")
     conn.commit()
     return {"cleared": True, "scope": "all"}
 
@@ -2727,6 +2775,8 @@ def _borrar_la_cuenta(user_id: str, aparatos: List[str],
             n["device_seen"] = conn.execute(
                 f"DELETE FROM device_seen WHERE device_id IN ({marcas})",
                 aparatos).rowcount
+            conn.execute(f"DELETE FROM bloques_servidos "
+                         f"WHERE device_id IN ({marcas})", aparatos)
             for tabla in ("detected_tracks_sync", "listen_sets_sync"):
                 n[tabla] = conn.execute(
                     f"DELETE FROM {tabla} WHERE user_id = ? "
