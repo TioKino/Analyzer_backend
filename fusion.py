@@ -301,8 +301,20 @@ def _colecciones(base, nuestro, suyo, _quitable):
             "collections": [vivos[k] for k in _orden(n, s, set(vivos))]}
 
 
-def _ediciones(base, nuestro, suyo, _quitable):
+def _sin_lo_que_no_tiene(b: Dict, n: Dict, quitable,
+                         tema: Callable[[Any], Any]) -> Dict:
+    """[n] con lo que le falta y no pudo quitar a propósito (ver
+    `sync_endpoints._quitable_por`): lo que no tiene no lo ha tocado."""
+    if quitable is None:
+        return n
+    faltan = {k: v for k, v in b.items()
+              if k not in n and not quitable(tema(k))}
+    return {**n, **faltan} if faltan else n
+
+
+def _ediciones(base, nuestro, suyo, quitable):
     b, n, s = (_del_mapa(x, "overrides") for x in (base, nuestro, suyo))
+    n = _sin_lo_que_no_tiene(b, n, quitable, lambda k: k)
 
     def juntar(bb, nn, ss):
         if not isinstance(nn, dict) or not isinstance(ss, dict):
@@ -340,7 +352,7 @@ def _pads_sin_repetir(vivos: Dict[Any, Dict], tocados: set) -> None:
             vivos[k] = {**c, "hotcueIndex": libre}
 
 
-def _cues(base, nuestro, suyo, _quitable):
+def _cues(base, nuestro, suyo, quitable):
     def clave(c):
         return c.get("id")
 
@@ -349,6 +361,7 @@ def _cues(base, nuestro, suyo, _quitable):
     s = _por_clave(suyo["cues"], clave)
     if n is None or s is None:
         return None
+    n = _sin_lo_que_no_tiene(b, n, quitable, lambda k: b[k].get("trackId"))
     vivos = {}
     for k in dict.fromkeys([*s, *n]):
         v = _a_tres(b.get(k, _NADA), n.get(k, _NADA), s.get(k, _NADA),
@@ -456,8 +469,9 @@ def fusionar(item_key: str, base: Any, nuestro: Any, suyo: Any,
     [base] (None = no se sabe).
 
     [quitable] dice de un id de tema si ese aparato pudo quitarlo a propósito
-    de un favorito, una sesión o una carpeta. Un aparato que aún no ha
-    recibido el tema no puede: lo que hizo fue limpiar lo que no reconocía.
+    de un favorito, una sesión o una carpeta, o sus ediciones o sus cues. Un
+    aparato que no tiene el tema no puede: lo que hizo fue limpiar lo que no
+    reconocía.
 
     Un bloque mal formado (un `{}` donde va una lista) no se junta: se queda
     el que esté bien."""

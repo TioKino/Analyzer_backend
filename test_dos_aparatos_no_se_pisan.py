@@ -509,6 +509,112 @@ def test_el_movil_no_resucita_lo_que_borro_el_pc(dos):
     assert set(pc.temas) == {"t1", "t2"}
 
 
+# ── Borrar un tema en el móvil lo quita del móvil ────────────
+
+
+@pytest.fixture
+def con_un_tema(dos):
+    """El tema `t1` en los dos, con todo lo que le puso el DJ en el PC."""
+    pc, movil = dos
+    pc.analiza("t1", "t2").pon(
+        overrides=ediciones(t1={"title": "Mío"}, t2={"title": "Otro"}),
+        cues=cues(cue("a", "t1")), favorites=favs("t1", "t2"),
+        sessions=sesiones(sesion("s1", "t1", "t2"))).cierra()
+    movil.sincroniza()
+    assert set(movil.temas) == {"t1", "t2"}
+    return pc, movil
+
+
+def test_borrar_en_el_movil_no_toca_lo_del_ordenador(con_un_tema):
+    """La app de hasta la 2.11.0 quitaba con él sus ediciones y el favorito, y
+    al reiniciar, su sitio en las sesiones; un mes después, los cues."""
+    pc, movil = con_un_tema
+    antes = copy.deepcopy(pc.bloques)
+    movil.borra("t1").pon(
+        overrides=ediciones(t2={"title": "Otro"}), cues=cues(),
+        favorites=favs("t2"), sessions=sesiones(sesion("s1", "t2"))).cierra()
+
+    pc.sincroniza()
+    assert set(pc.temas) == {"t1", "t2"}
+    assert pc.bloques == antes
+    movil.sincroniza()
+    assert set(movil.temas) == {"t2"}
+    # Un ordenador nuevo recibe el tema: en la cuenta sigue vivo.
+    otro = App(pc.c, "macos-dmg", vieja=pc.vieja)
+    vincula(pc, otro)
+    otro.sincroniza()
+    assert set(otro.temas) == {"t1", "t2"}
+
+
+def test_y_no_vuelve_al_movil_porque_el_pc_lo_retoque(con_un_tema):
+    pc, movil = con_un_tema
+    movil.borra("t1").cierra()
+    pc.analiza("t1", "t2", bpm=127).cierra()
+    assert movil.pendiente() == {"analysis_modified": 1}
+    movil.sincroniza()
+    assert set(movil.temas) == {"t2"}
+    assert filas("item_key = 't1' AND deleted = 0")
+
+
+def test_recuperarlo_en_el_movil_le_da_lo_ultimo(con_un_tema):
+    pc, movil = con_un_tema
+    movil.borra("t1").cierra()
+    pc.analiza("t1", bpm=127).cierra()
+    movil.analiza("t1")  # sale de la papelera, como estaba
+    movil.cierra()
+    movil.sincroniza()
+    assert movil.temas["t1"]["bpm"] == 127
+    pc.sincroniza()
+    assert pc.temas["t1"]["bpm"] == 127, "no pisa lo del PC con lo de antes"
+
+
+def test_si_el_pc_lo_borro_despues_volver_a_anadirlo_lo_trae(con_un_tema):
+    pc, movil = con_un_tema
+    movil.borra("t1").cierra()
+    pc.borra("t1").cierra()
+    movil.analiza("t1").cierra()
+    pc.sincroniza()
+    assert set(pc.temas) == {"t1", "t2"}
+
+
+def test_restaurar_desde_la_nube_lo_devuelve_al_movil(client):
+    pc = App(client, "windows", vieja=False)
+    movil = App(client, "ios", vieja=False)
+    vincula(pc, movil)
+    pc.analiza("t1").sincroniza()
+    movil.sincroniza()
+    movil.borra("t1").sincroniza()
+    assert movil.pendiente() == {}
+    movil.baja_todo()
+    assert set(movil.temas) == {"t1"}
+    # Y vuelve a recibir lo que cambie.
+    pc.analiza("t1", bpm=127).sincroniza()
+    movil.sincroniza()
+    assert movil.temas["t1"]["bpm"] == 127
+
+
+def test_lo_que_solo_tiene_el_movil_se_borra_de_verdad(dos):
+    pc, movil = dos
+    movil.analiza("t9").cierra()  # el PC no ha llegado a verlo
+    movil.borra("t9").cierra()
+    pc.sincroniza()
+    assert pc.temas == {}
+
+
+@pytest.mark.parametrize("vieja", [True, False])
+def test_un_movil_solo_borra_para_siempre(client, vieja):
+    movil = App(client, "android", vieja=vieja)
+    movil.analiza("t1").pon(
+        overrides=ediciones(t1={"title": "Mío"})).sincroniza()
+    movil.borra("t1").pon(overrides=ediciones()).sincroniza()
+    assert filas("item_key = 't1' AND deleted = 1")
+    pc = App(client, "windows", vieja=vieja)
+    vincula(movil, pc)
+    pc.sincroniza()
+    assert pc.temas == {}
+    assert pc.bloques["all_overrides"] == ediciones()
+
+
 # ── «La buena es esta» ───────────────────────────────────────
 
 

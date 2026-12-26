@@ -1596,11 +1596,12 @@ def _con_copia(data_type: str, item_key: str) -> bool:
 def _quitable_por(conn: sqlite3.Connection, device_id: str,
                   user_id: str) -> Callable[[Any], bool]:
     """¿Pudo [device_id] quitar a propósito este tema de un favorito, una
-    sesión o una carpeta? No, si el tema está vivo en la cuenta y a él no le ha
-    llegado: hasta la 2.11.0 la app, al arrancar, limpiaba de sus favoritos y
-    sesiones los temas que no reconocía, y subía la lista recortada. Un móvil
-    recién vinculado, con la biblioteca a medio bajar, vaciaba así los
-    favoritos y las sesiones del escritorio."""
+    sesión o una carpeta, o sus ediciones o sus cues? No, si el tema está vivo
+    en la cuenta y él no lo tiene: hasta la 2.11.0 la app, al arrancar, limpiaba
+    de sus favoritos y sesiones los temas que no reconocía, y subía la lista
+    recortada. Un móvil recién vinculado, con la biblioteca a medio bajar,
+    vaciaba así los favoritos y las sesiones del escritorio. Y borrar un tema
+    del móvil se llevaba las ediciones que el DJ había hecho en el PC."""
     vistos: Dict[str, bool] = {}
 
     def puede(tema: Any) -> bool:
@@ -1611,12 +1612,15 @@ def _quitable_por(conn: sqlite3.Connection, device_id: str,
             fila = conn.execute(
                 "SELECT last_device_id, deleted FROM sync_items WHERE key = ?",
                 (key,)).fetchone()
-            vistos[tema] = (
-                fila is None or bool(fila[1]) or fila[0] == device_id
-                or conn.execute(
-                    "SELECT 1 FROM device_seen "
+            if fila is None or fila[1]:
+                vistos[tema] = True
+            else:
+                visto = conn.execute(
+                    "SELECT hash FROM device_seen "
                     "WHERE device_id = ? AND item_key = ?",
-                    (device_id, key)).fetchone() is not None)
+                    (device_id, key)).fetchone()
+                vistos[tema] = (not (visto[0] or "").startswith(_QUITADO)
+                                if visto else fila[0] == device_id)
         return vistos[tema]
 
     return puede
@@ -1637,6 +1641,60 @@ _UPSERT_ITEM = """INSERT INTO sync_items
        fusion = excluded.fusion"""
 
 
+# Lo que un móvil ha quitado de SU biblioteca y sigue en la cuenta. Va en el
+# hash de `device_seen` con el que tenía detrás: no se le vuelve a mandar
+# (salvo si pide la cuenta entera) y se reconoce si lo recupera.
+_QUITADO = "quitado:"
+_NO_LO_QUITO = (f"(ds.hash IS NULL OR substr(ds.hash, 1, {len(_QUITADO)}) "
+                f"!= '{_QUITADO}')")
+
+
+def _quitar_solo_del_movil(conn: sqlite3.Connection, req: PushRequest,
+                           user_id: str) -> set:
+    """Los temas que este móvil borra y tiene otro aparato de la cuenta: se
+    quitan de él y nada más. Devuelve sus ids.
+
+    «El PC manda»: ningún aparato hace caso de lo que borra un móvil. Hasta el
+    2026-12-26 aquí se marcaba borrado para todos, así que el ordenador se
+    quedaba el tema, pero uno nuevo ya no lo recibía, y las ediciones que el
+    móvil quitaba con él desaparecían también del ordenador."""
+    temas = [c.item_key for c in req.changes
+             if c.deleted and c.data_type == "analysis"]
+    if not temas or not is_mobile_platform(req.device_type):
+        return set()
+    otros = [r[0] for r in conn.execute(
+        "SELECT device_id FROM user_devices WHERE user_id = ? "
+        "AND device_id != ?", (user_id, req.device_id))]
+    if not otros:
+        return set()
+    marcas = ",".join("?" for _ in otros)
+    quitados = set()
+    for i in range(0, len(temas), _PUSH_POR_TANDA):
+        conn.execute("BEGIN IMMEDIATE")
+        for tema in temas[i:i + _PUSH_POR_TANDA]:
+            key = f"{user_id}|analysis|{tema}"
+            fila = conn.execute(
+                "SELECT deleted, last_device_id FROM sync_items "
+                "WHERE key = ?", (key,)).fetchone()
+            if fila is None or fila[0]:
+                continue
+            if fila[1] == req.device_id and conn.execute(
+                    "SELECT 1 FROM device_seen ds WHERE item_key = ? "
+                    f"AND device_id IN ({marcas}) AND {_NO_LO_QUITO} LIMIT 1",
+                    (key, *otros)).fetchone() is None:
+                continue  # solo lo tiene él: borrarlo es borrarlo
+            visto = conn.execute(
+                "SELECT hash FROM device_seen "
+                "WHERE device_id = ? AND item_key = ?",
+                (req.device_id, key)).fetchone()
+            antes = (visto[0] or "") if visto else ""
+            if not antes.startswith(_QUITADO):
+                _apuntar_seen(conn, req.device_id, key, _QUITADO + antes, None)
+            quitados.add(tema)
+        conn.commit()
+    return quitados
+
+
 def _push_con(conn: sqlite3.Connection, req: PushRequest,
               user_id: str) -> dict:
     now = _now_iso()
@@ -1644,10 +1702,17 @@ def _push_con(conn: sqlite3.Connection, req: PushRequest,
     fusionados: List[str] = []
     no_le_llego = False
     sueltos = []
+    # Antes que los bloques: un aparato no quita del favorito, la sesión ni las
+    # ediciones de la cuenta un tema que él ya no tiene (`_quitable_por`).
+    solo_de_aqui = _quitar_solo_del_movil(conn, req, user_id)
 
     for change in req.changes:
         if _is_collective(change.data_type):
             skipped += 1  # ver COLLECTIVE_DATA_TYPES
+            continue
+        if (change.deleted and change.data_type == "analysis"
+                and change.item_key in solo_de_aqui):
+            synced += 1
             continue
         key = f"{user_id}|{change.data_type}|{change.item_key}"
         if (not change.deleted
@@ -1677,9 +1742,15 @@ def _push_con(conn: sqlite3.Connection, req: PushRequest,
                 "WHERE device_id = ? AND item_key = ?",
                 (req.device_id, key)).fetchone()
             copia = payload_json if _con_copia(data_type, item_key) else None
+            lo_quito = bool(visto) and visto[0].startswith(_QUITADO)
             if fila and fila[0] == nuevo and bool(fila[1]) == bool(borrado):
                 skipped += 1
-            elif fila and visto and not borrado and (
+            elif (fila and lo_quito and not borrado and not fila[1]
+                    and visto[0] == _QUITADO + nuevo):
+                # Lo recupera en el móvil, y otro aparato lo ha cambiado
+                # entretanto: vuelve a tener lo de antes, y le llega lo nuevo.
+                skipped += 1
+            elif fila and visto and not lo_quito and not borrado and (
                     visto[0] == nuevo or _borrado_por_el_pc(fila, visto, req)):
                 # Sube otra vez lo que ya tenía, y otro aparato lo ha cambiado
                 # después; o el PC lo borró y el móvil no lo sabe todavía. No
@@ -2043,7 +2114,7 @@ def _pull_con(conn, device_id, user_id, full, type_list, limit, offset,
     params.append(user_id)
     if not full:
         sql += (" AND (si.last_device_id != ? OR si.fusion = 1) "
-                "AND ds.hash IS NOT si.hash")
+                f"AND ds.hash IS NOT si.hash AND {_NO_LO_QUITO}")
         params.append(device_id)
     if type_list:
         placeholders = ",".join("?" for _ in type_list)
@@ -2200,12 +2271,12 @@ def _pendiente_de(device_id: str, user_id: str) -> dict:
 # Lo que le espera a un aparato: lo de su cuenta que escribió otro, o que juntó
 # el servidor, y que no ha visto con ese contenido. El MISMO criterio que
 # `/sync/pull` sin `full`.
-_LO_QUE_LE_ESPERA = """
+_LO_QUE_LE_ESPERA = f"""
     FROM sync_items si
     LEFT JOIN device_seen ds ON ds.device_id = ? AND ds.item_key = si.key
     WHERE si.user_id = ?
       AND (si.last_device_id != ? OR si.fusion = 1)
-      AND ds.hash IS NOT si.hash"""
+      AND ds.hash IS NOT si.hash AND {_NO_LO_QUITO}"""
 
 # Un análisis por tema; el blob `all_analysis` es de antes de la 2.9.3.
 _POR_TEMA = "si.data_type = 'analysis' AND si.item_key != 'all_analysis'"
