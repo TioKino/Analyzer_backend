@@ -15,6 +15,7 @@ routes/search.py (paso 2): este router SI se monta y los endpoints inline
 se BORRAN -> sin duplicacion stale.
 """
 
+import math
 import re
 import logging
 import os
@@ -276,7 +277,8 @@ def _validate_community_field(field: str, value: str):
             bpm_val = float(normalized)
         except (TypeError, ValueError):
             return None, "bpm debe ser numerico"
-        if bpm_val <= 0 or bpm_val > 999:
+        # `nan` pasa cualquier comparación: ni es <= 0 ni es > 999.
+        if not math.isfinite(bpm_val) or bpm_val <= 0 or bpm_val > 999:
             return None, "bpm fuera de rango (0.1-999)"
         from bpm_utils import normalize_bpm_to_canonical
         try:
@@ -287,7 +289,7 @@ def _validate_community_field(field: str, value: str):
     if field == 'energy':
         try:
             e_val = int(float(normalized))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):  # `inf` desborda
             return None, "energy debe ser entero"
         if e_val < 1 or e_val > 10:
             return None, "energy debe estar entre 1 y 10"

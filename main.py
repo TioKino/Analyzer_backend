@@ -187,6 +187,7 @@ from validation import (
     get_client_ip,
     client_platform,
     platform_family,
+    mismo_secreto,
     ValidationError,
 )
 
@@ -348,7 +349,7 @@ def _write_signature_ok(body: bytes, signature: str, timestamp: str) -> bool:
     signed = (timestamp.encode() + b'.' + body) if timestamp else body
     for secret in secrets_list:
         expected = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
-        if hmac.compare_digest(signature, expected):
+        if mismo_secreto(signature, expected):
             return True
     return False
 
@@ -881,6 +882,11 @@ if IS_LOCAL_ENGINE:
         manda en sus peticiones al motor; aquí se apunta el último."""
         apuntar_token_del_aparato(request.headers.get("X-Device-Token"))
         return await call_next(request)
+
+    # El último que se añade es el primero que ve la petición: lo que no es de
+    # este ordenador no llega ni al CORS (`motor_local_cerrado.py`).
+    from motor_local_cerrado import SoloEsteOrdenador
+    app.add_middleware(SoloEsteOrdenador)
 
 
 # ==================== TELEMETRIA: ERRORES DEL CLIENTE ====================
@@ -3265,6 +3271,57 @@ async def _recibir_audio(file: UploadFile) -> str:
     return tmp_path
 
 
+def _aplicar_el_consenso(result, consensus: dict) -> None:
+    """Lo que corrigieron a mano los DJs (tabla `corrections`), sobre el BPM,
+    la tonalidad y la energía de un análisis nuevo. `consensus` es lo de
+    `db.get_all_consensus`: `{campo: (valor, votos)}`, un voto por cuenta.
+
+      1 o 2 cuentas: no se aplica.
+      3 o más (`MIN_CUENTAS_CAMBIO_MANUAL`): se aplica, salvo sobre lo que
+        dice un programa de DJ.
+      5 o más: también sobre eso.
+
+    Un valor que no se entiende o que no puede ser no se aplica, y **la
+    tonalidad se pone con su Camelot**: hasta el 2026-12-26 se cambiaba solo la
+    tonalidad, y el tema se guardaba con «Am» y el Camelot de la que midió el
+    DSP, que es el número con el que se ordena y se mezcla."""
+    def manda(campo, fuente):
+        valor, votos = consensus.get(campo) or (None, 0)
+        if votos >= 5 or (votos >= MIN_CUENTAS_CAMBIO_MANUAL and fuente not in
+                          ('rekordbox', 'traktor', 'virtualdj', 'beatport')):
+            return valor, votos
+        return None, 0
+
+    valor, votos = manda('bpm', result.bpm_source)
+    if votos:
+        try:
+            bpm = float(valor)
+        except (TypeError, ValueError):
+            bpm = 0.0
+        if 40 <= bpm <= 250:  # `nan` no lo cumple
+            result.bpm = bpm
+            result.bpm_source = f"consensus_{votos}"
+
+    # La tonalidad se vota escrita («Am») o en Camelot («8A»): la misma cosa.
+    for campo in ('key', 'camelot'):
+        valor, votos = manda(campo, result.key_source)
+        key, camelot = normalize_musical_key(valor) or (None, None)
+        if key:
+            result.key = key
+            result.camelot = camelot or get_camelot(key)
+            result.key_source = f"consensus_{votos}"
+            break
+
+    valor, votos = manda('energy', None)
+    if votos:
+        try:
+            energia = float(valor)
+        except (TypeError, ValueError):
+            energia = 0.0
+        if 1 <= energia <= 10:
+            result.energy_dj = int(energia)
+
+
 async def _analizar(request: Request, file: UploadFile, force: bool,
                     force_audd: bool):
     """El cuerpo de /analyze. Tiene cinco salidas (acierto por nombre, por
@@ -3760,50 +3817,8 @@ async def _analizar(request: Request, file: UploadFile, force: bool,
             result.genre = ab_genre
             result.genre_source = "acousticbrainz"
 
-        # ================================================================
-        # CONSENSO PROGRESIVO PARA BPM, KEY, ENERGY
-        # ================================================================
-        # 1 usuario  = se guarda, no se aplica
-        # 2 usuarios = sugerencia (no sobreescribe Rekordbox/Beatport)
-        # 3+ usuarios = se aplica automaticamente
-        # 5+ usuarios = sobreescribe todo incluido Rekordbox/Beatport
-        # ================================================================
+        _aplicar_el_consenso(result, consensus)
 
-        bpm_consensus = consensus.get('bpm')
-        if bpm_consensus:
-            votes = bpm_consensus[1]
-            try:
-                consensus_bpm = float(bpm_consensus[0])
-                if votes >= 5:
-                    result.bpm = consensus_bpm
-                    result.bpm_source = f"consensus_{votes}"
-                elif votes >= MIN_CUENTAS_CAMBIO_MANUAL and result.bpm_source not in ["rekordbox", "traktor", "virtualdj", "beatport"]:
-                    result.bpm = consensus_bpm
-                    result.bpm_source = f"consensus_{votes}"
-            except (ValueError, TypeError):
-                pass
-
-        key_consensus = consensus.get('key')
-        if key_consensus:
-            votes = key_consensus[1]
-            if votes >= 5:
-                result.key = key_consensus[0]
-                result.key_source = f"consensus_{votes}"
-            elif votes >= MIN_CUENTAS_CAMBIO_MANUAL and result.key_source not in ["rekordbox", "traktor", "virtualdj"]:
-                result.key = key_consensus[0]
-                result.key_source = f"consensus_{votes}"
-
-        energy_consensus = consensus.get('energy')
-        if energy_consensus:
-            votes = energy_consensus[1]
-            try:
-                consensus_energy = float(energy_consensus[0])
-                if votes >= MIN_CUENTAS_CAMBIO_MANUAL:
-                    result.energy_dj = int(consensus_energy)
-                    result.energy_source = f"consensus_{votes}"
-            except (ValueError, TypeError):
-                pass
-        
         # Guardar en BD. engine_source distingue render vs local_engine
         # para que el panel admin pueda comparar latencias y cobertura por
         # motor. Se marca aqui porque /analyze es la unica via de creacion
@@ -4058,7 +4073,19 @@ async def _analizar(request: Request, file: UploadFile, force: bool,
             os.unlink(tmp_path)
 
 @app.post("/correction")
-async def save_correction(request: CorrectionRequest):
+def save_correction(request: CorrectionRequest, http: Request):
+    """La corrección a mano de los clientes de hasta la 2.10.x (los de hoy
+    votan en `/community/override`). Alimenta `corrections`, que `/analyze`
+    aplica con tres cuentas de acuerdo (`_aplicar_el_consenso`).
+
+    Es un voto, así que pasa por lo mismo que los demás desde el 2026-12-26:
+    el valor se comprueba y el guard de procedencia mira la IP
+    (`_guard_vote_source`). Hasta ese día no miraba nada, y sin `device_id`
+    cada petición contaba como un DJ distinto: tres `curl` dictaban el BPM o
+    la tonalidad de un tema a todos, y cinco pasaban por encima de Rekordbox.
+    Sin aparato, el voto es ahora el de su IP, uno por tema y campo."""
+    from routes.community import _guard_vote_source, _validate_community_field
+
     #  Validar campos
     track_id = validate_track_id(request.track_id)
     field = sanitize_string(request.field, max_length=50, allow_empty=False, field_name="field")
@@ -4068,9 +4095,30 @@ async def save_correction(request: CorrectionRequest):
     # Validar que el campo sea uno permitido
     allowed_fields = {'genre', 'bpm', 'key', 'camelot', 'energy', 'artist', 'title', 'label', 'track_type'}
     if field not in allowed_fields:
-        raise HTTPException(400, f"Campo no permitido: {field}. Permitidos: {', '.join(allowed_fields)}")
-    
-    db.save_correction(track_id, field, old_value, new_value, request.fingerprint, request.device_id)
+        raise HTTPException(400, f"Campo no permitido: {field}. Permitidos: {', '.join(sorted(allowed_fields))}")
+    if field in ('key', 'camelot'):
+        key, camelot = normalize_musical_key(new_value) or (None, None)
+        new_value = (key if field == 'key' else camelot) or ''
+        if not new_value:
+            raise HTTPException(400, f"{field} no válido")
+    elif field == 'bpm':
+        # Sin llevarlo a su octava (`_validate_community_field` lo hace para
+        # los votos de hoy): aquí se guarda lo que escribió el DJ.
+        if _validate_community_field('bpm', new_value)[1]:
+            raise HTTPException(400, "bpm no válido")
+    elif field in ('energy', 'track_type', 'genre'):
+        new_value, error = _validate_community_field(field, new_value)
+        if error:
+            raise HTTPException(400, error)
+
+    device_id = sanitize_string(request.device_id or '', max_length=80,
+                                field_name="device_id")
+    if not device_id:
+        device_id = f"ip:{db.hash_ip(get_client_ip(http))}"
+    if request.fingerprint:
+        _guard_vote_source(http, request.fingerprint, device_id)
+
+    db.save_correction(track_id, field, old_value, new_value, request.fingerprint, device_id)
 
     votes = 0
     status = "saved"
@@ -6681,7 +6729,7 @@ def _verify_admin_bearer(
         return  # Dev local: sin token
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(401, "Admin token requerido")
-    if not hmac.compare_digest(credentials.credentials, ADMIN_TOKEN):
+    if not mismo_secreto(credentials.credentials, ADMIN_TOKEN):
         raise HTTPException(401, "Admin token requerido")
 
 

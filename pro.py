@@ -34,7 +34,6 @@ venda Fundador; encenderlo antes bajaría a todo el mundo al cupo gratis sin
 que nadie pueda comprar nada.
 """
 
-import hmac
 import logging
 import os
 import sqlite3
@@ -47,6 +46,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 import sync_endpoints
+from validation import mismo_secreto
 
 logger = logging.getLogger(__name__)
 
@@ -269,8 +269,7 @@ async def pro_revenuecat(request: Request):
     esperado = os.getenv("REVENUECAT_WEBHOOK_AUTH", "")
     if not esperado:
         raise HTTPException(503, "webhook sin configurar")
-    if not hmac.compare_digest(request.headers.get("Authorization", ""),
-                               esperado):
+    if not mismo_secreto(request.headers.get("Authorization", ""), esperado):
         raise HTTPException(401, "bad authorization")
     try:
         cuerpo = await request.json()
@@ -364,7 +363,7 @@ async def pro_estado(b: EstadoPro, request: Request):
     if not fila:
         raise HTTPException(403, f"Device '{b.device_id}' not registered.")
     token = request.headers.get("X-Device-Token", "")
-    if not fila[1] or not token or not hmac.compare_digest(token, fila[1]):
+    if not mismo_secreto(token, fila[1]):
         raise HTTPException(401, "Device token required")
     compra = compra_activa(conn, fila[0])
     return {"cuenta": fila[0], "pro": compra is not None,

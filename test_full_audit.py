@@ -241,9 +241,13 @@ class TestA017_AdminAuthTimingAttack:
         # compare_digest y no `==`. Un test de wall-clock seria flaky en CI.
         import inspect
         from main import _verify_admin_bearer
+        from validation import mismo_secreto
         src = inspect.getsource(_verify_admin_bearer)
-        assert "hmac.compare_digest" in src, (
-            "_verify_admin_bearer debe usar hmac.compare_digest para evitar "
+        assert "mismo_secreto(" in src, (
+            "_verify_admin_bearer debe comparar con validation.mismo_secreto"
+        )
+        assert "hmac.compare_digest" in inspect.getsource(mismo_secreto), (
+            "mismo_secreto debe usar hmac.compare_digest para evitar "
             "timing attacks contra ADMIN_TOKEN"
         )
         assert " == ADMIN_TOKEN" not in src and "ADMIN_TOKEN ==" not in src, (

@@ -9,7 +9,6 @@ Auth: X-Admin-Secret header checked against ADMIN_SECRET env var.
 
 import asyncio
 import csv
-import hmac
 import io
 import json
 import logging
@@ -30,7 +29,9 @@ import limpieza
 import portadas
 import embudo
 import resumen_diario
-from validation import DESKTOP_PLATFORMS, is_desktop_platform, is_mobile_platform
+from validation import (
+    DESKTOP_PLATFORMS, is_desktop_platform, is_mobile_platform, mismo_secreto,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +64,7 @@ async def _verify_admin_secret(request: Request):
             raise HTTPException(500, "ADMIN_SECRET required in production")
         return  # Dev mode: no auth
     header = request.headers.get("X-Admin-Secret", "")
-    # Constant-time comparison para evitar timing attack (finding B-H1 que
-    # se habia pasado por alto en este router; sync_endpoints y routes/admin
-    # si lo tenian aplicado desde el AUDIT 2026-04-20).
-    if not hmac.compare_digest(header, secret):
+    if not mismo_secreto(header, secret):
         raise HTTPException(401, "Invalid or missing X-Admin-Secret")
 
 

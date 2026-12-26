@@ -150,7 +150,9 @@ else:
 
 # Configurar variables de entorno ANTES de importar main
 os.environ['PORT'] = '8000'
-os.environ['HOST'] = '0.0.0.0'
+# Solo este ordenador (`motor_local_cerrado.py`): con 0.0.0.0 lo oía toda la
+# wifi. `DJA_MOTOR_HOST` lo abre a propósito.
+os.environ['HOST'] = (os.environ.get('DJA_MOTOR_HOST') or '').strip() or '127.0.0.1'
 os.environ['DEBUG'] = 'false'
 os.environ['LOCAL_ENGINE'] = 'true'  # Señal para main.py: modo local, CPU del usuario
 os.environ['DATABASE_PATH'] = os.path.join(DATA_DIR, 'local_analysis.db')
@@ -216,7 +218,7 @@ def main():
     # uvicorn usa el logging ya configurado arriba (FileHandler -> engine.log).
     uvicorn.run(
         app,
-        host="0.0.0.0",
+        host=os.environ['HOST'],
         port=8000,
         log_level="info",
         access_log=True,

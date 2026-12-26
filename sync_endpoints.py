@@ -35,7 +35,7 @@ from datetime import datetime, timezone, timedelta
 _DIAS_EMISOR_CALLADO = 3
 import gzip, json, hashlib, sqlite3, os, threading, time
 import fusion
-from validation import is_desktop_platform, is_mobile_platform
+from validation import is_desktop_platform, is_mobile_platform, mismo_secreto
 
 from config import SYNC_AUTH_SECRET, ADMIN_TOKEN
 
@@ -115,14 +115,14 @@ async def _verify_sync_auth(request: Request):
         signed = ts.encode() + b"." + body
         for slot, secret in enumerate(auth_secrets):
             expected = _hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
-            if _hmac.compare_digest(signature, expected):
+            if mismo_secreto(signature, expected):
                 valid = True
                 matched_slot = slot
                 break
     else:
         for slot, secret in enumerate(auth_secrets):
             expected = _hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-            if _hmac.compare_digest(signature, expected):
+            if mismo_secreto(signature, expected):
                 valid = True
                 matched_slot = slot
                 break
@@ -163,7 +163,7 @@ async def _verify_sync_auth(request: Request):
             # Si el dispositivo aun no tiene token emitido NO se rechaza: es un
             # cliente ya actualizado hablando de un device_id que todavia no lo
             # ha reclamado. Rechazarlo romperia sync justo en la migracion.
-            if stored and not _hmac.compare_digest(token, stored):
+            if stored and not mismo_secreto(token, stored):
                 raise HTTPException(
                     status_code=401, detail="Invalid device token")
             # Token correcto: a partir de AHORA se le exige. Se sella una sola
@@ -2639,7 +2639,7 @@ async def sync_clear(request: Request, device_id: Optional[str] = None):
     admin_key = request.headers.get("X-Admin-Key", "")
 
     # Constant-time comparison to prevent timing attacks on the admin key.
-    admin_ok = bool(admin_key and ADMIN_TOKEN and _hmac.compare_digest(admin_key, ADMIN_TOKEN))
+    admin_ok = mismo_secreto(admin_key, ADMIN_TOKEN)
     if not admin_ok:
         raise HTTPException(
             status_code=403,
@@ -2825,7 +2825,7 @@ async def sync_borrar_mis_datos(b: BorrarMisDatos, request: Request):
                    "Call POST /sync/register first.")
     token = request.headers.get("X-Device-Token", "")
     guardado = fila[1]
-    if not guardado or not token or not _hmac.compare_digest(token, guardado):
+    if not mismo_secreto(token, guardado):
         raise HTTPException(status_code=401, detail="Device token required")
 
     user_id = fila[0]
@@ -3172,7 +3172,7 @@ async def _verify_admin(request: Request):
     if not auth.startswith("Bearer "):
         raise HTTPException(401, "Admin token required")
     # Constant-time comparison to prevent timing attacks.
-    if not _hmac.compare_digest(auth[7:], ADMIN_TOKEN):
+    if not mismo_secreto(auth[7:], ADMIN_TOKEN):
         raise HTTPException(401, "Admin token required")
 
 

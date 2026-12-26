@@ -17,9 +17,33 @@ Uso:
 # bloque del decorador de validacion y se fue con el al borrarlo (2026-08-20).
 from fastapi import HTTPException, Request
 from typing import Optional, Tuple
+import hmac
 import re
 import os
 import shutil
+
+# ============================================================================
+# CREDENCIALES
+# ============================================================================
+
+def mismo_secreto(recibido: Optional[str], esperado: Optional[str]) -> bool:
+    """¿Es [recibido] la credencial [esperado]? En tiempo constante, y con lo
+    que venga en la cabecera.
+
+    `hmac.compare_digest` con dos `str` lanza `TypeError` si alguno lleva algo
+    que no sea ASCII, y una cabecera puede traerlo (Starlette la decodifica en
+    latin-1): hasta el 2026-12-26, una «ñ» en `X-Admin-Secret`, en la firma del
+    sync o en el `Authorization` del aviso de RevenueCat era un 500 en vez de
+    un 401, y un 500 sale en el panel de errores como un fallo nuestro. Sin
+    ninguna de las dos, `False`: una credencial vacía no abre nada.
+
+    Toda comparación de una credencial va por aquí
+    (`test_las_credenciales_aguantan_lo_que_llegue.py`)."""
+    if not recibido or not esperado:
+        return False
+    return hmac.compare_digest(str(recibido).encode('utf-8', 'surrogatepass'),
+                               str(esperado).encode('utf-8', 'surrogatepass'))
+
 
 # ============================================================================
 # CONSTANTES DE VALIDACIÓN

@@ -28,7 +28,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from validation import sanitize_string, validate_limit
+from validation import mismo_secreto, sanitize_string, validate_limit
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +41,6 @@ def _require_admin(request: Request) -> None:
     (main importa este módulo). En dev sin ADMIN_TOKEN se deja pasar; en
     Render/Railway sin token se falla rápido con 500, igual que el resto.
     """
-    import hmac as _hmac
     import os as _os
 
     token = _os.environ.get('ADMIN_TOKEN', '')
@@ -50,7 +49,7 @@ def _require_admin(request: Request) -> None:
             raise HTTPException(500, "ADMIN_TOKEN required in production")
         return
     auth = request.headers.get('Authorization', '')
-    if not auth.startswith('Bearer ') or not _hmac.compare_digest(auth[7:], token):
+    if not auth.startswith('Bearer ') or not mismo_secreto(auth[7:], token):
         raise HTTPException(401, "Admin token requerido")
 
 
