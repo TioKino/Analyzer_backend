@@ -163,6 +163,31 @@ def test_un_fichero_ilegible_no_se_vuelve_a_intentar(client, app_mod, monkeypatc
         'un fichero ilegible se volvió a analizar: subirlo otra vez no lo arregla')
 
 
+def test_la_respuesta_dice_por_que_fallo(client, app_mod, monkeypatch):
+    """La app no puede distinguirlo del BPM 0. Hasta el 2026-12-26 no lo
+    decía nadie: el fichero contaba como analizado y no salía ni en la
+    biblioteca ni en «Imports fallidos»."""
+    roto = _wav(411.0)
+    monkeypatch.setattr(app_mod, 'analyze_audio',
+                        _Revienta(subprocess.CalledProcessError(1, 'ffmpeg')))
+    assert _subir(client, 'roto_2.mp3', roto)['fallo'] == 'ilegible'
+    # De la caché (por nombre y por huella), lo mismo.
+    assert _subir(client, 'roto_2.mp3', roto)['fallo'] == 'ilegible'
+    assert _subir(client, 'roto_2_bis.mp3', roto)['fallo'] == 'ilegible'
+    # Y la ficha por huella, que es lo que lee la app tras el pre-check.
+    fp = hashlib.md5(roto).hexdigest()
+    ficha = client.get(f'/analysis/by-fingerprint/{fp}').json()
+    assert ficha['fallo'] == 'ilegible' and ficha['bpm'] == 0
+
+    monkeypatch.setattr(app_mod, 'analyze_audio',
+                        _Revienta(RuntimeError('un bug del DSP')))
+    assert _subir(client, 'error_2.mp3', _wav(413.0))['fallo'] == 'error'
+
+
+def test_un_analisis_bueno_no_dice_fallo(client, app_mod):
+    assert _subir(client, 'bueno.mp3', _wav(415.0)).get('fallo') is None
+
+
 def test_si_el_reintento_sale_bien_el_tema_queda_analizado(client, app_mod, monkeypatch):
     audio = _wav(405.0)
     fp = hashlib.md5(audio).hexdigest()
@@ -226,7 +251,8 @@ def test_las_tres_puertas_miran_la_regla():
     main_src = Path('main.py').read_text(encoding='utf-8')
     assert main_src.count('analisis_fallido.se_reintenta(') == 2, (
         'los dos atajos de caché de /analyze (por nombre y por huella)')
-    assert "track_data['fallo']" in main_src
+    # Va en el resultado, así que se guarda (`model_dump`) y se contesta.
+    assert "result.fallo = (analisis_fallido.ILEGIBLE" in main_src
     assert "track_data['intentos_fallidos']" in main_src
     rutas = Path('routes/analysis_artwork.py').read_text(encoding='utf-8')
     assert 'analisis_fallido.se_reintenta(' in rutas

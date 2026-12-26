@@ -1409,6 +1409,12 @@ class AnalysisResult(BaseModel):
     # el 2026-12-07): {usadas, cupo, pro}. Solo con force_audd. Con `pro`
     # False y el cupo lleno, la app enseña el aviso de Pro.
     cupo_de_limpiar: Optional[dict] = None
+    # Solo en el relleno de un análisis FALLIDO (BPM 0): por qué falló,
+    # 'ilegible' o 'error' (`analisis_fallido`). La app no puede distinguirlo
+    # del BPM 0, y hasta el 2026-12-26 no decía nada: contaba el fichero como
+    # analizado y el tema no salía ni en la biblioteca ni en «Imports
+    # fallidos».
+    fallo: Optional[str] = None
 
 class CorrectionRequest(BaseModel):
     track_id: str
@@ -4016,17 +4022,19 @@ async def _analizar(request: Request, file: UploadFile, force: bool,
                 artwork_url=None,
             )
             
+            # Por qué falló y cuántas veces lleva, para saber si se reintenta
+            # (`analisis_fallido`): un fichero ilegible no; un error nuestro,
+            # como mucho tres veces más. El motivo va también en la respuesta:
+            # la app lo enseña en «Imports fallidos».
+            result.fallo = (analisis_fallido.ILEGIBLE if is_corrupt_audio
+                            else analisis_fallido.ERROR)
+
             # Guardar en BD (marcado como pendiente de anlisis real)
             track_data = result.model_dump()
             track_data['id'] = fingerprint
             track_data['filename'] = file.filename
             track_data['fingerprint'] = fingerprint
             track_data['analysis_status'] = 'failed'  # Marcador especial
-            # Por qué falló y cuántas veces lleva, para saber si se reintenta
-            # (`analisis_fallido`): un fichero ilegible no; un error nuestro,
-            # como mucho tres veces más.
-            track_data['fallo'] = (analisis_fallido.ILEGIBLE if is_corrupt_audio
-                                   else analisis_fallido.ERROR)
             track_data['intentos_fallidos'] = analisis_fallido.intentos_tras(
                 db.get_track_by_fingerprint(fingerprint))
             # La plataforma SI se sella, igual que en el camino normal. El

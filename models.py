@@ -72,6 +72,9 @@ class AnalysisResult(BaseModel):
     artwork_url: Optional[str] = None
     preview_url: Optional[str] = None
     fingerprint: Optional[str] = None
+    # Por qué falló, solo en el relleno de un análisis fallido
+    # (`analisis_fallido`): 'ilegible' o 'error'.
+    fallo: Optional[str] = None
 
 
 class CorrectionRequest(BaseModel):
