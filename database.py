@@ -6235,6 +6235,28 @@ class AnalysisDB:
         finally:
             conn.close()
 
+    def quitar_rutas_de_los_errores(self) -> int:
+        """Quita la ruta del fichero del DJ de los errores que mandó una app
+        de antes del 2026-12-27 (`validation.sin_rutas`). Devuelve cuántos."""
+        from validation import sin_rutas
+        conn = self._open_conn()
+        try:
+            c = conn.cursor()
+            filas = c.execute(
+                "SELECT id, error_msg FROM analysis_errors "
+                "WHERE endpoint LIKE 'client:%' AND error_msg IS NOT NULL"
+            ).fetchall()
+            cambios = [(limpio, i) for i, msg in filas
+                       if (limpio := sin_rutas(msg)) != msg]
+            c.executemany(
+                'UPDATE analysis_errors SET error_msg = ? WHERE id = ?', cambios)
+            conn.commit()
+            return len(cambios)
+        except sqlite3.OperationalError:
+            return 0
+        finally:
+            conn.close()
+
     def resolve_errors_before(self, antes: Optional[str] = None) -> int:
         """«Dar todo por visto» del panel (2026-10-28): marca como resueltos
         los errores sin resolver anteriores a `antes` (UTC; por defecto,

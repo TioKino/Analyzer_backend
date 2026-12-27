@@ -908,12 +908,13 @@ def report_client_error(payload: ClientErrorPayload, request: Request):
     forma es valida, aun si el INSERT falla (no queremos que un fallo de
     telemetria desencadene otro error en el cliente).
     """
+    from validation import sin_rutas
     if _telemetria_de_mas(request):
         return JSONResponse(status_code=202, content={"ok": False, "logged": False})
     error_class = (payload.error_class or 'Unknown')[:120]
     # Tamanos por encima del limite del schema: el cliente deberia truncar,
     # pero por defensa server-side reaplicamos.
-    error_msg = (payload.error_msg or '')[:500]
+    error_msg = sin_rutas((payload.error_msg or '')[:500])
     stack = (payload.stack or '')[:2000] if payload.stack else None
     context = (payload.context or 'unknown')[:60]
     platform = (payload.platform or '')[:20] or None

@@ -26,6 +26,31 @@ import shutil
 # CREDENCIALES
 # ============================================================================
 
+# Una ruta del ordenador o del móvil de un DJ dentro de un mensaje de error.
+# Llega hasta el FINAL de lo que puede ser ruta: un título lleva comillas,
+# paréntesis y dos puntos, y cortar antes dejaría medio título a la vista.
+_RUTA = re.compile(
+    r"(?<![\w.:/])(?:file://)?"
+    r"(?:(?<=path = ')"
+    r"|content://"
+    r"|/(?:Users|home|root|Volumes|storage|sdcard|data|var|private|mnt|media|run|tmp)/"
+    r"|[A-Za-z]:[\\/]"
+    r"|\\\\(?=[^\\\s]))"
+    r"(?:.*(?='? \(OS Error)|.*(?=: [A-Z])|.+)")
+
+
+def sin_rutas(texto: str) -> str:
+    """[texto] sin las rutas de los ficheros de nadie (`<ruta>.mp3`).
+
+    La app limpia las suyas desde el 2026-12-27; las de antes mandaban la
+    excepción tal cual, con la carpeta del usuario y el nombre del tema, y la
+    política de privacidad dice que eso no se guarda nunca."""
+    def tapada(m) -> str:
+        ext = re.search(r"\.([A-Za-z0-9]{2,4})(['\"]?)$", m.group(0))
+        return "<ruta>" + (f".{ext.group(1).lower()}{ext.group(2)}" if ext else "")
+    return _RUTA.sub(tapada, texto)
+
+
 def mismo_secreto(recibido: Optional[str], esperado: Optional[str]) -> bool:
     """¿Es [recibido] la credencial [esperado]? En tiempo constante, y con lo
     que venga en la cabecera.

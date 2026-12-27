@@ -174,8 +174,10 @@ def pasada(bases: Dict[str, str], dir_copias: str, db,
     try:
         r["errores"] = db.prune_old_errors(days=DIAS_DE_UN_ERROR,
                                            only_resolved=False)
+        r["errores_con_ruta"] = db.quitar_rutas_de_los_errores()
         logger.info(f"[Errores] {r['errores']} errores de más de "
-                    f"{DIAS_DE_UN_ERROR} días borrados")
+                    f"{DIAS_DE_UN_ERROR} días borrados; "
+                    f"{r['errores_con_ruta']} con la ruta de un fichero, limpios")
     except Exception as e:  # noqa: BLE001
         r["errores_error"] = str(e)
         logger.error(f"[Errores] falló la poda: {e}")
