@@ -216,11 +216,3 @@ def test_el_envoltorio_de_analyze_lo_llama():
     # Después de mejorar con la comunidad: si no, nunca vería lo importado.
     assert (fuente.index('_mejorar_con_la_comunidad')
             < fuente.index('_apuntar_lo_importado_recibido'))
-
-
-def test_el_reset_borra_tambien_lo_recibido():
-    import inspect
-
-    fuente = inspect.getsource(main)
-    bloque = fuente[fuente.index('analysis_tables = ('):]
-    assert '"imported_recibido"' in bloque[:bloque.index(')')]

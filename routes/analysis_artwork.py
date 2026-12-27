@@ -43,7 +43,6 @@ import portadas
 
 from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
-from fastapi.responses import FileResponse, Response
 
 from validation import artwork_online_allowed, get_client_ip, hay_sitio_en_disco
 from pydantic import BaseModel
@@ -401,7 +400,6 @@ def _ficha_desde_fila(safe_fp, existing):
         # "mejor gana" en sync comunitario, item 8).
         result = {
             "id": existing.get('id'),
-            "filename": existing.get('filename'),
             "artist": existing.get('artist'),
             "title": existing.get('title'),
             "duration": existing.get('duration') or 0,
@@ -422,6 +420,9 @@ def _ficha_desde_fila(safe_fp, existing):
     # version del mismo audio (otro usuario) aporto una fuente superior despues
     # de que este track se analizara, el cliente la recibe al re-consultar.
     _merge_cluster_best_into(result, safe_fp, existing)
+    # El nombre del fichero es el del último DJ que lo analizó, y esto se lo
+    # damos a cualquiera que pregunte por la huella. La app no lo lee.
+    result.pop('filename', None)
     return result
 
 

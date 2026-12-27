@@ -166,6 +166,12 @@ class BeatGridCorrectionRequest(BaseModel):
 @community_router.post("/community/beat-grid")
 def submit_beat_grid_correction(request: BeatGridCorrectionRequest, http: Request):
     """Recibe correccion de beat grid de un DJ"""
+    if not (math.isfinite(request.bpm_adjust) and abs(request.bpm_adjust) <= 500
+            and math.isfinite(request.beat_offset)
+            and abs(request.beat_offset) <= 600
+            and math.isfinite(request.original_bpm)
+            and 0 <= request.original_bpm <= 999):
+        raise HTTPException(400, "Rejilla fuera de rango")
     _guard_vote_source(http, request.fingerprint, request.device_id)
     try:
         db.submit_beat_grid_correction(
@@ -175,8 +181,9 @@ def submit_beat_grid_correction(request: BeatGridCorrectionRequest, http: Reques
             beat_offset=request.beat_offset,
             original_bpm=request.original_bpm,
         )
-        print(f"[Community] Beat grid correction: fp={request.fingerprint[:8]}... "
-              f"BPM+{request.bpm_adjust:.2f} OFF+{request.beat_offset*1000:.1f}ms")
+        logger.info(
+            f"[Community] Beat grid correction: fp={request.fingerprint[:8]}... "
+            f"BPM+{request.bpm_adjust:.2f} OFF+{request.beat_offset*1000:.1f}ms")
         return {"status": "ok"}
     except Exception as e:
         logger.error(f"[Community] Error saving beat grid: {e}")
@@ -618,7 +625,7 @@ def rate_track_endpoint(req: TrackRatingRequest, http: Request = None):
         return {"status": "ok", **result}
     except Exception as e:
         logger.error(f"[Community] Error rating: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Error interno")
 
 
 @community_router.get("/community/popularity/{fingerprint}")
@@ -637,6 +644,11 @@ def get_popularity(fingerprint: str, device_id: str = ""):
 # el 2026-11-12 (auditoría, S6).
 
 
+# La app manda la biblioteca entera en `library-updates`; la mayor que hay son
+# unos 15.000 temas.
+MAX_HUELLAS_POR_PETICION = 60_000
+
+
 class MyRatingsBatchRequest(BaseModel):
     fingerprints: List[str]
     device_id: str
@@ -648,7 +660,8 @@ def get_my_ratings_batch(req: MyRatingsBatchRequest):
     la columna de rating personal de la libreria desktop. Devuelve {fingerprint:
     rating}; los no valorados por este device no aparecen (cliente asume 0)."""
     try:
-        return db.get_my_ratings_batch(req.fingerprints, req.device_id)
+        return db.get_my_ratings_batch(
+            req.fingerprints[:MAX_HUELLAS_POR_PETICION], req.device_id)
     except Exception as e:
         logger.error(f"[Community] Error my-ratings batch: {e}")
         return {}
@@ -676,7 +689,7 @@ def get_library_updates(req: LibraryUpdatesRequest):
     Devuelve {tracks_updated, by_type, examples}. Best-effort: {} si falla."""
     try:
         return db.get_community_updates_for_library(
-            req.fingerprints,
+            req.fingerprints[:MAX_HUELLAS_POR_PETICION],
             since=req.since,
             exclude_device_id=req.device_id,
         )

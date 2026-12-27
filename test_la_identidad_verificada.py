@@ -392,15 +392,6 @@ def test_una_bd_que_falla_no_tumba_el_analisis(app_mod, sin_red, monkeypatch):
     assert r['artist'] == 'AudD'
 
 
-def test_el_reset_la_borra(app_mod):
-    import inspect
-
-    fuente = inspect.getsource(app_mod)
-    i = fuente.index('analysis_tables = (')
-    assert '"identidad_verificada"' in fuente[i:i + 600]
-    assert '"audd_no_hizo_falta"' in fuente[i:i + 600]
-
-
 def test_el_panel_lo_cuenta(app_mod):
     from routes import admin_panel
 

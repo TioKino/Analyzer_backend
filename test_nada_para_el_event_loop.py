@@ -112,12 +112,11 @@ def _corrutinas_que_paran(ficheros):
 
 
 def _del_servidor():
-    fuera = ('conftest.py', 'push_existing_previews.py')
     return sorted(
         r for r in glob.glob(os.path.join(AQUI, '*.py'))
         + glob.glob(os.path.join(AQUI, 'routes', '*.py'))
         if not os.path.basename(r).startswith('test_')
-        and os.path.basename(r) not in fuera)
+        and os.path.basename(r) != 'conftest.py')
 
 
 def test_ninguna_corrutina_toca_la_base_el_disco_ni_la_red():

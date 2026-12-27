@@ -57,22 +57,6 @@ class TestDosUsuariosMismoNombre:
 
     NOMBRE = "01 - Intro.mp3"
 
-    def test_la_huella_distingue_lo_que_el_nombre_confunde(self, db):
-        fp_a, fp_b = uuid.uuid4().hex, uuid.uuid4().hex
-        _guardar(db, filename=self.NOMBRE, fingerprint=fp_a,
-                 artist="DJ ALPHA", bpm=128.0)
-
-        # El lookup por NOMBRE encuentra el track de A aunque B suba otro audio.
-        por_nombre = db.get_track_by_filename(self.NOMBRE)
-        assert por_nombre is not None, "el atajo por nombre sigue existiendo"
-
-        # Pero la huella de B NO coincide -> el cache-hit debe descartarse.
-        guardada = (db._row_to_dict(por_nombre) or {}).get('fingerprint')
-        assert guardada == fp_a
-        assert guardada != fp_b, (
-            "si estas dos huellas fueran iguales el test no probaria nada"
-        )
-
     def test_el_lookup_por_huella_no_devuelve_el_track_ajeno(self, db):
         """La comprobacion que ahora hace /analyze: por huella, no por nombre."""
         fp_a, fp_b = uuid.uuid4().hex, uuid.uuid4().hex
@@ -118,19 +102,6 @@ class TestBorradoConForce:
         )
         assert superviviente['artist'] == "DJ ALPHA"
 
-    def test_el_borrado_por_nombre_arrasa_con_todo(self, db):
-        """Deja constancia de POR QUE no se usa `delete_track_by_filename` en
-        el camino de force. El metodo sigue existiendo (lo usan otros flujos),
-        pero sobre un nombre compartido se lleva las filas de todos."""
-        nombre = "Untitled.mp3"
-        fp_a, fp_b = uuid.uuid4().hex, uuid.uuid4().hex
-        _guardar(db, filename=nombre, fingerprint=fp_a, artist="DJ ALPHA")
-        _guardar(db, filename=nombre, fingerprint=fp_b, artist="DJ BETA")
-
-        db.delete_track_by_filename(nombre)
-
-        assert db.get_track_by_fingerprint(fp_a) is None
-        assert db.get_track_by_fingerprint(fp_b) is None
         # Si algun dia este test falla porque solo borra una, genial: querra
         # decir que el metodo se acoto y el comentario de arriba sobra.
 
@@ -233,19 +204,4 @@ class TestElEndpointDeVerdad:
         assert app_mod.db.get_track_by_fingerprint(fp_ajeno) is not None, (
             "SEC-01 VIVO: un force=true de otro usuario borro el track de A "
             "solo por compartir nombre de fichero"
-        )
-
-
-class TestFilasLegacySinHuella:
-    def test_sin_huella_no_se_puede_verificar(self, db):
-        """Una fila sin `fingerprint` no es verificable. La decision tomada es
-        NO servirla como cache-hit: preferimos reanalizar a arriesgarnos a
-        devolver el analisis de un desconocido."""
-        _guardar(db, filename='viejo.mp3', fingerprint='',
-                 artist='DESCONOCIDO', id_='legacy-001')
-        fila = db.get_track_by_filename('viejo.mp3')
-        guardada = (db._row_to_dict(fila) or {}).get('fingerprint')
-        assert guardada in ('', None)
-        assert guardada != uuid.uuid4().hex, (
-            "una huella vacia nunca debe considerarse coincidencia"
         )

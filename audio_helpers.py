@@ -17,6 +17,16 @@ from fastapi.responses import JSONResponse
 logger = logging.getLogger(__name__)
 
 
+def ffmpeg_bin() -> str:
+    """La ruta del ffmpeg de ESTE servidor: el que lleva dentro el motor local
+    (`local_engine` pone `FFMPEG_BIN`) o, en Render, el del PATH.
+
+    Toda llamada pasa por aquí. Hasta el 2026-12-27 la lectura de repuesto lo
+    llamaba por su nombre, y el de la app no está en el PATH: en Windows, donde
+    nada más sabe abrirlos, ningún `.m4a` se analizaba con el motor local."""
+    return os.environ.get('FFMPEG_BIN') or 'ffmpeg'
+
+
 def beat_track_seguro(y, sr, **kwargs):
     """`librosa.beat.beat_track` que no se cae con audio sin percusion.
 
@@ -279,8 +289,3 @@ def find_drop_timestamp(y, sr, segments: dict) -> float:
 # el 2026-10-06 (antes el de trozos tenia una copia). No la recrees aqui.
 # Y `detect_vocals_improved` tambien se borro ese dia: decia «con voces» a
 # casi cualquier tema con agudos (ver `main.analyze_audio`).
-
-
-def get_acousticbrainz_genre(fingerprint=None, artist=None, title=None):
-    """AcousticBrainz cerro en 2022. Stub que retorna None."""
-    return None

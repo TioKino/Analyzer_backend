@@ -1137,16 +1137,6 @@ class AnalysisDB:
     def _rows_to_list(self, rows) -> List[Dict]:
         return [self._row_to_dict(row) for row in rows if row]
 
-    def get_track_by_filename(self, filename):
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute('SELECT * FROM tracks WHERE filename = ?', (filename,))
-            result = c.fetchone()
-            return result
-        finally:
-            conn.close()
-
     def get_track_by_id(self, track_id: str) -> Optional[Dict]:
         conn = self._open_conn()
         try:
@@ -2631,11 +2621,6 @@ class AnalysisDB:
             return valor, votos
         return None, 0
 
-    def get_collective_genre(self, fingerprint):
-        """Legacy: usa get_consensus con minimo 3 votos."""
-        value, count = self.get_consensus(fingerprint, 'genre', min_votes=3)
-        return value
-
     def get_all_consensus(self, fingerprint):
         """
         Obtiene consenso para todos los campos de un track.
@@ -2676,199 +2661,11 @@ class AnalysisDB:
 
     # ==================== BUSQUEDAS ====================
 
-    def search_by_artist(self, artist: str, limit: int = 50) -> List[Dict]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            c.execute('''
-                SELECT * FROM tracks
-                WHERE artist LIKE ? COLLATE NOCASE
-                ORDER BY artist, title
-                LIMIT ?
-            ''', (f'%{artist}%', limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
-
-    def search_by_genre(self, genre: str, limit: int = 100) -> List[Dict]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            c.execute('''
-                SELECT * FROM tracks
-                WHERE genre LIKE ? COLLATE NOCASE
-                ORDER BY energy_dj DESC, bpm
-                LIMIT ?
-            ''', (f'%{genre}%', limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
-
-    def search_by_bpm_range(self, min_bpm: float, max_bpm: float, limit: int = 100) -> List[Dict]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            c.execute('''
-                SELECT * FROM tracks
-                WHERE bpm BETWEEN ? AND ?
-                ORDER BY bpm
-                LIMIT ?
-            ''', (min_bpm, max_bpm, limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
-
-    def search_by_energy(self, min_energy: int, max_energy: int = 10, limit: int = 100) -> List[Dict]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            c.execute('''
-                SELECT * FROM tracks
-                WHERE energy_dj BETWEEN ? AND ?
-                ORDER BY energy_dj DESC, bpm
-                LIMIT ?
-            ''', (min_energy, max_energy, limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
-
-    def search_by_key(self, key: str, limit: int = 100) -> List[Dict]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            c.execute('''
-                SELECT * FROM tracks
-                WHERE key = ? COLLATE NOCASE OR camelot = ? COLLATE NOCASE
-                ORDER BY bpm, energy_dj
-                LIMIT ?
-            ''', (key, key, limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
-
-    def search_compatible_keys(self, camelot: str, limit: int = 50) -> List[Dict]:
-        if not camelot or len(camelot) < 2:
-            return []
-
-        try:
-            number = int(camelot[:-1])
-            letter = camelot[-1].upper()
-        except (ValueError, IndexError):
-            return []
-
-        compatible = [camelot]
-        prev_num = 12 if number == 1 else number - 1
-        next_num = 1 if number == 12 else number + 1
-        compatible.append(f'{prev_num}{letter}')
-        compatible.append(f'{next_num}{letter}')
-        other_letter = 'B' if letter == 'A' else 'A'
-        compatible.append(f'{number}{other_letter}')
-
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            placeholders = ','.join(['?' for _ in compatible])
-            c.execute(f'''
-                SELECT * FROM tracks
-                WHERE camelot IN ({placeholders})
-                ORDER BY CASE camelot WHEN ? THEN 0 ELSE 1 END, energy_dj DESC
-                LIMIT ?
-            ''', (*compatible, camelot, limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
-
-    def search_by_track_type(self, track_type: str, limit: int = 100) -> List[Dict]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            c.execute('''
-                SELECT * FROM tracks
-                WHERE track_type LIKE ? COLLATE NOCASE
-                ORDER BY energy_dj, bpm
-                LIMIT ?
-            ''', (f'%{track_type}%', limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
-
     # Columnas validas para busquedas - whitelist de seguridad
     _VALID_COLUMNS = frozenset({
         'artist', 'genre', 'bpm', 'energy_dj', 'key', 'camelot', 'track_type',
         'title', 'filename', 'duration', 'fingerprint'
     })
-
-    def search_advanced(self, artist=None, genre=None, min_bpm=None, max_bpm=None,
-                       min_energy=None, max_energy=None, key=None, track_type=None, limit=100):
-        """Busqueda avanzada con multiples filtros.
-        SEGURIDAD: Las condiciones WHERE usan columnas hardcoded (no de user input).
-        Los valores siempre van por parametros '?' (nunca interpolados)."""
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            conditions = []
-            params = []
-
-            if artist:
-                conditions.append('artist LIKE ? COLLATE NOCASE')
-                params.append(f'%{artist}%')
-            if genre:
-                conditions.append('genre LIKE ? COLLATE NOCASE')
-                params.append(f'%{genre}%')
-            if min_bpm is not None:
-                conditions.append('bpm >= ?')
-                params.append(min_bpm)
-            if max_bpm is not None:
-                conditions.append('bpm <= ?')
-                params.append(max_bpm)
-            if min_energy is not None:
-                conditions.append('energy_dj >= ?')
-                params.append(min_energy)
-            if max_energy is not None:
-                conditions.append('energy_dj <= ?')
-                params.append(max_energy)
-            if key:
-                conditions.append('(key = ? COLLATE NOCASE OR camelot = ? COLLATE NOCASE)')
-                params.extend([key, key])
-            if track_type:
-                conditions.append('track_type LIKE ? COLLATE NOCASE')
-                params.append(f'%{track_type}%')
-
-            where_clause = ' AND '.join(conditions) if conditions else '1=1'
-
-            c.execute(f'''
-                SELECT * FROM tracks
-                WHERE {where_clause}
-                ORDER BY energy_dj DESC, bpm
-                LIMIT ?
-            ''', (*params, limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
 
     def get_all_tracks(self, limit: int = 1000) -> List[Dict]:
         conn = self._open_conn()
@@ -2880,111 +2677,11 @@ class AnalysisDB:
         finally:
             conn.close()
 
-    def get_unique_artists(self) -> List[str]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute('''
-                SELECT DISTINCT artist FROM tracks
-                WHERE artist IS NOT NULL AND artist != ''
-                ORDER BY artist COLLATE NOCASE
-            ''')
-            results = [row['artist'] for row in c.fetchall()]
-            return results
-        finally:
-            conn.close()
-
-    def get_unique_genres(self) -> List[str]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute('''
-                SELECT DISTINCT genre FROM tracks
-                WHERE genre IS NOT NULL AND genre != ''
-                ORDER BY genre COLLATE NOCASE
-            ''')
-            results = [row['genre'] for row in c.fetchall()]
-            return results
-        finally:
-            conn.close()
-
-    def get_stats(self) -> Dict:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            c.execute('SELECT COUNT(*) AS n FROM tracks')
-            total_tracks = c.fetchone()['n']
-
-            c.execute('SELECT COUNT(DISTINCT artist) AS n FROM tracks WHERE artist IS NOT NULL')
-            unique_artists = c.fetchone()['n']
-
-            c.execute('SELECT COUNT(DISTINCT genre) AS n FROM tracks WHERE genre IS NOT NULL')
-            unique_genres = c.fetchone()['n']
-
-            c.execute('SELECT AVG(bpm) AS v FROM tracks')
-            avg_bpm = c.fetchone()['v'] or 0
-
-            c.execute('SELECT AVG(energy_dj) AS v FROM tracks')
-            avg_energy = c.fetchone()['v'] or 0
-
-            c.execute('SELECT SUM(duration) AS v FROM tracks')
-            total_duration = c.fetchone()['v'] or 0
-
-
-            return {
-                'total_tracks': total_tracks,
-                'unique_artists': unique_artists,
-                'unique_genres': unique_genres,
-                'avg_bpm': round(avg_bpm, 1),
-                'avg_energy': round(avg_energy, 1),
-                'total_duration_hours': round(total_duration / 3600, 1)
-            }
-        finally:
-            conn.close()
-
-    def save_dj_note(self, track_id: str, note: str, fingerprint: Optional[str] = None):
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute('''
-                INSERT INTO dj_notes (track_id, fingerprint, note, created_at)
-                VALUES (?, ?, ?, ?)
-            ''', (track_id, fingerprint, note, datetime.now().isoformat()))
-            conn.commit()
-        finally:
-            conn.close()
-
-    def get_dj_notes(self, track_id: str) -> List[Dict]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute('''
-                SELECT note, created_at FROM dj_notes
-                WHERE track_id = ? ORDER BY created_at DESC
-            ''', (track_id,))
-            results = [{'note': row['note'], 'created_at': row['created_at']} for row in c.fetchall()]
-            return results
-        finally:
-            conn.close()
-
     def delete_track(self, track_id: str) -> bool:
         conn = self._open_conn()
         try:
             c = conn.cursor()
             c.execute('DELETE FROM tracks WHERE id = ?', (track_id,))
-            deleted = c.rowcount > 0
-            conn.commit()
-            return deleted
-        finally:
-            conn.close()
-
-    def delete_track_by_filename(self, filename: str) -> bool:
-        """Elimina un track por su filename para permitir reanalisis completo"""
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute('DELETE FROM tracks WHERE filename = ?', (filename,))
             deleted = c.rowcount > 0
             conn.commit()
             return deleted
@@ -3335,40 +3032,6 @@ class AnalysisDB:
                     'total_ratings': row['total_ratings'] or 0,
                 }
             return {'analysis_count': 0, 'dj_count': 0, 'avg_rating': 0, 'total_ratings': 0}
-        finally:
-            conn.close()
-
-    def get_track_popularity_batch(self, fingerprints: List[str]) -> Dict[str, Dict]:
-        """Popularidad de varios fingerprints en UNA query (columna de libreria
-        del cliente desktop). Devuelve {fingerprint: {analysis_count, dj_count,
-        avg_rating, total_ratings}}. Los que no esten en la tabla NO aparecen
-        (el cliente asume 0). Acota a 500 por si el cliente no trocea."""
-        fps = [f for f in (fingerprints or []) if f][:500]
-        if not fps:
-            return {}
-        # Memoria colectiva por sonido: consultar por el cluster acustico, pero
-        # devolver keyed por el fingerprint ORIGINAL que mando el cliente.
-        canon = self.canonical_community_keys(fps)          # {orig -> cluster}
-        keys = list({canon[f] for f in fps})
-        placeholders = ','.join('?' * len(keys))
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute(
-                'SELECT fingerprint, analysis_count, dj_count, avg_rating, '
-                'total_ratings FROM track_popularity '
-                f'WHERE fingerprint IN ({placeholders})',
-                keys,
-            )
-            by_key: Dict[str, Dict] = {}
-            for row in c.fetchall():
-                by_key[row['fingerprint']] = {
-                    'analysis_count': row['analysis_count'] or 0,
-                    'dj_count': row['dj_count'] or 0,
-                    'avg_rating': round(row['avg_rating'] or 0, 1),
-                    'total_ratings': row['total_ratings'] or 0,
-                }
-            return {f: by_key[canon[f]] for f in fps if canon[f] in by_key}
         finally:
             conn.close()
 
@@ -5431,10 +5094,6 @@ class AnalysisDB:
     # Mantenidos como wrappers de los genéricos arriba. Asi el codigo legacy
     # de main.py + clientes Flutter pre-Fase 4 siguen funcionando sin cambios.
 
-    def submit_track_type_override(self, fingerprint: str, device_id: str, track_type: str) -> None:
-        """Wrapper legacy: delega a submit_community_override(field='track_type')."""
-        self.submit_community_override(fingerprint, device_id, 'track_type', track_type)
-
     def get_track_type_consensus(self, fingerprint: str) -> Optional[Dict]:
         """Wrapper legacy: delega a get_community_consensus(field='track_type').
 
@@ -5450,10 +5109,6 @@ class AnalysisDB:
             'total': consensus['total'],
             'distribution': consensus['distribution'],
         }
-
-    def get_track_type_votes(self, fingerprint: str) -> Dict:
-        """Wrapper legacy: delega a get_community_votes(field='track_type')."""
-        return self.get_community_votes(fingerprint, 'track_type')
 
     # ==================== AUDD AUTO-TRIGGER LOG ====================
 
@@ -6198,37 +5853,6 @@ class AnalysisDB:
             return c.rowcount or 0
         except sqlite3.OperationalError:
             return 0
-        finally:
-            conn.close()
-
-    def get_funnel_counts(self, *, days: int = 30) -> dict:
-        """Devuelve, para los ultimos `days` dias, cuantos DISPOSITIVOS UNICOS
-        dispararon cada evento del embudo. Distinct por device_id → mide
-        personas, no repeticiones. La UI calcula el drop-off entre pasos.
-
-        Los eventos ANONIMOS (los de la web, que se mandan sin device_id a
-        proposito) cuentan uno por fila: `COUNT(DISTINCT device_id)` ignora los
-        NULL en SQL, asi que sin el COALESCE salian 0 por muchos que hubiera.
-        Para un evento sin identidad "dispositivos unicos" no esta definido."""
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute(
-                "SELECT event_name, "
-                "       COUNT(DISTINCT COALESCE(device_id, 'anon:' || id)) AS devices, "
-                "       COUNT(*) AS total "
-                "FROM events "
-                "WHERE timestamp >= datetime('now', ?) "
-                "GROUP BY event_name",
-                (f'-{int(days)} days',),
-            )
-            rows = c.fetchall()
-            return {
-                r['event_name']: {'devices': r['devices'], 'total': r['total']}
-                for r in rows
-            }
-        except sqlite3.OperationalError:
-            return {}
         finally:
             conn.close()
 
@@ -7395,107 +7019,6 @@ class AnalysisDB:
             }
         except sqlite3.OperationalError:
             return {'error': 'tabla tracks no disponible'}
-        finally:
-            conn.close()
-
-    def get_fingerprint_stats(self) -> Dict[str, int]:
-        """Stats agregadas para el panel admin: cuantos tracks tienen
-        fingerprint, cuantos no, y cuantas colisiones hay (mismo fp,
-        distinto id). Las colisiones son la senal mas clara de que el
-        dedup actual exact-match esta dejando pasar duplicados — si la
-        cifra crece con el tiempo, justifica invertir en Hamming distance
-        (item 9 del backlog).
-        """
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            stats = {
-                'total_tracks': 0,
-                'with_fingerprint': 0,
-                'without_fingerprint': 0,
-                'unique_fingerprints': 0,
-                'collision_groups': 0,
-                'collision_extra_rows': 0,
-            }
-            r = c.execute('SELECT COUNT(*) AS n FROM tracks').fetchone()
-            stats['total_tracks'] = int(r['n']) if r else 0
-
-            r = c.execute(
-                'SELECT COUNT(*) AS n FROM tracks '
-                "WHERE fingerprint IS NOT NULL AND fingerprint != ''"
-            ).fetchone()
-            stats['with_fingerprint'] = int(r['n']) if r else 0
-            stats['without_fingerprint'] = stats['total_tracks'] - stats['with_fingerprint']
-
-            r = c.execute(
-                'SELECT COUNT(DISTINCT fingerprint) AS n FROM tracks '
-                "WHERE fingerprint IS NOT NULL AND fingerprint != ''"
-            ).fetchone()
-            stats['unique_fingerprints'] = int(r['n']) if r else 0
-
-            # Colisiones: grupos con >=2 tracks distintos compartiendo fp.
-            # "collision_extra_rows" = filas que sobran (cada grupo de N
-            # aporta N-1). Si suma 0, el dedup actual cubre todo.
-            r = c.execute(
-                'SELECT COUNT(*) AS groups, COALESCE(SUM(n - 1), 0) AS extras '
-                'FROM (SELECT fingerprint, COUNT(*) AS n FROM tracks '
-                "      WHERE fingerprint IS NOT NULL AND fingerprint != '' "
-                '      GROUP BY fingerprint HAVING n > 1)'
-            ).fetchone()
-            if r:
-                stats['collision_groups'] = int(r['groups'])
-                stats['collision_extra_rows'] = int(r['extras'])
-            return stats
-        except sqlite3.OperationalError:
-            return {
-                'total_tracks': 0,
-                'with_fingerprint': 0,
-                'without_fingerprint': 0,
-                'unique_fingerprints': 0,
-                'collision_groups': 0,
-                'collision_extra_rows': 0,
-            }
-        finally:
-            conn.close()
-
-    def count_analysis_sources(self) -> Dict[str, Dict[str, int]]:
-        """Breakdown agregado de `*_source` (bpm, key, genre, track_type)
-        a partir de los analisis guardados en `tracks.analysis_json`.
-
-        Las columnas fisicas no existen — los sources viven dentro del
-        JSON. Usamos `json_extract` (SQLite json1, presente en builds
-        modernas). Si el motor no tiene json1, devuelve dict vacio.
-
-        Returns:
-            {
-              'bpm': {'rekordbox': 12, 'local_engine': 80, ...},
-              'key': {...},
-              'genre': {...},
-              'track_type': {...},
-            }
-        """
-        fields = ('bpm_source', 'key_source', 'genre_source', 'track_type_source')
-        out: Dict[str, Dict[str, int]] = {f.replace('_source', ''): {} for f in fields}
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            for field in fields:
-                short = field.replace('_source', '')
-                try:
-                    rows = c.execute(
-                        f"SELECT COALESCE(json_extract(analysis_json, '$.{field}'), 'unknown') AS src, "
-                        '       COUNT(*) AS n '
-                        '  FROM tracks '
-                        ' WHERE analysis_json IS NOT NULL '
-                        ' GROUP BY src'
-                    ).fetchall()
-                    for r in rows:
-                        src = r['src'] or 'unknown'
-                        out[short][str(src)] = int(r['n'])
-                except sqlite3.OperationalError:
-                    # json1 no disponible en este SQLite — saltar el campo.
-                    continue
-            return out
         finally:
             conn.close()
 

@@ -1,5 +1,5 @@
 """Tests para el pipe de eventos de producto (embudo onboarding/retencion):
-log_event, get_funnel_counts (distinct por device_id) y purge_old_events.
+log_event y purge_old_events.
 
 BD temporal por test (aislada de analysis.db real), mismo patron que
 test_telemetry.py.
@@ -27,11 +27,26 @@ def db():
             pass
 
 
+def _cuentas(db, *, days=30):
+    """Por evento, en cuántos aparatos distintos y cuántas veces. Los anónimos
+    (la web) cuentan uno por fila: DISTINCT se deja fuera los NULL."""
+    conn = db._open_conn()
+    try:
+        return {r['event_name']: {'devices': r['devices'], 'total': r['total']}
+                for r in conn.execute(
+                    "SELECT event_name, COUNT(DISTINCT COALESCE(device_id, "
+                    "'anon:' || id)) AS devices, COUNT(*) AS total FROM events "
+                    "WHERE timestamp >= datetime('now', ?) GROUP BY event_name",
+                    (f'-{days} days',))}
+    finally:
+        conn.close()
+
+
 class TestLogEvent:
     def test_log_and_count_basic(self, db):
         db.log_event(device_id='d1', event_name='app_opened', platform='ios')
         db.log_event(device_id='d2', event_name='app_opened', platform='android')
-        counts = db.get_funnel_counts(days=30)
+        counts = _cuentas(db, days=30)
         assert counts['app_opened']['devices'] == 2
         assert counts['app_opened']['total'] == 2
 
@@ -39,7 +54,7 @@ class TestLogEvent:
         # Mismo device dispara el evento 3 veces -> 1 device, 3 total.
         for _ in range(3):
             db.log_event(device_id='d1', event_name='import_completed')
-        counts = db.get_funnel_counts(days=30)
+        counts = _cuentas(db, days=30)
         assert counts['import_completed']['devices'] == 1
         assert counts['import_completed']['total'] == 3
 
@@ -55,7 +70,7 @@ class TestLogEvent:
         """
         for _ in range(3):
             db.log_event(device_id=None, event_name='web_visit', platform='web')
-        counts = db.get_funnel_counts(days=30)
+        counts = _cuentas(db, days=30)
         assert counts['web_visit']['devices'] == 3, (
             'los eventos anonimos deben contar uno por fila: sin identidad, '
             '"dispositivos unicos" no esta definido'
@@ -69,7 +84,7 @@ class TestLogEvent:
         db.log_event(device_id='d1', event_name='app_opened')
         db.log_event(device_id=None, event_name='app_opened')
         db.log_event(device_id=None, event_name='app_opened')
-        counts = db.get_funnel_counts(days=30)
+        counts = _cuentas(db, days=30)
         assert counts['app_opened']['devices'] == 3   # d1 + los dos anonimos
         assert counts['app_opened']['total'] == 4
 
@@ -95,7 +110,7 @@ class TestLogEvent:
 
     def test_event_name_truncated(self, db):
         db.log_event(device_id='d1', event_name='x' * 200)
-        counts = db.get_funnel_counts(days=30)
+        counts = _cuentas(db, days=30)
         # La clave existe y esta acotada a 80 chars.
         key = next(iter(counts))
         assert len(key) == 80
@@ -115,9 +130,9 @@ class TestFunnelWindow:
         finally:
             conn.close()
         # Ventana 30d: solo el reciente.
-        assert db.get_funnel_counts(days=30)['app_opened']['devices'] == 1
+        assert _cuentas(db, days=30)['app_opened']['devices'] == 1
         # Ventana 60d: ambos.
-        assert db.get_funnel_counts(days=60)['app_opened']['devices'] == 2
+        assert _cuentas(db, days=60)['app_opened']['devices'] == 2
 
 
 class TestPurge:
@@ -135,7 +150,7 @@ class TestPurge:
         deleted = db.purge_old_events(keep_days=90)
         assert deleted == 1
         # El reciente sobrevive.
-        assert db.get_funnel_counts(days=200)['app_opened']['devices'] == 1
+        assert _cuentas(db, days=200)['app_opened']['devices'] == 1
 
     def test_purge_empty_is_zero(self, db):
         assert db.purge_old_events(keep_days=90) == 0
@@ -143,7 +158,7 @@ class TestPurge:
 
 class TestEmptyFunnel:
     def test_no_events_returns_empty(self, db):
-        assert db.get_funnel_counts(days=30) == {}
+        assert _cuentas(db, days=30) == {}
 
 
 def _open(db, device, days_ago):

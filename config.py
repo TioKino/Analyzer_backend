@@ -15,7 +15,6 @@ PRODUCCIÓN (Render):
 
 import os
 from pathlib import Path
-from typing import Optional
 
 # Intentar cargar python-dotenv
 try:
@@ -37,10 +36,11 @@ AUDD_API_TOKEN: str = os.getenv('AUDD_API_TOKEN', '')
 DISCOGS_TOKEN: str = os.getenv('DISCOGS_TOKEN', '')
 LASTFM_API_KEY: str = os.getenv('LASTFM_API_KEY', '')
 
-# MusicBrainz User Agent (no requiere token)
+# MusicBrainz no pide token, pero sí que cada petición diga quién es (quien
+# no lo dice acaba limitado).
 MUSICBRAINZ_USER_AGENT: str = os.getenv(
     'MUSICBRAINZ_USER_AGENT',
-    'DJAnalyzerPro/2.3.0 (https://github.com/tu-usuario/dj-analyzer-pro)'
+    'DJAnalyzerPro/2.11 (https://djanalyzerpro.com)'
 )
 
 
@@ -274,25 +274,6 @@ def print_config():
 
     print("=" * 55 + "\n")
     return is_valid
-
-
-def get_config_dict() -> dict:
-    """Retorna configuración como diccionario (sin tokens)."""
-    return {
-        'version': '2.3.0',
-        'debug': DEBUG,
-        'base_url': BASE_URL,
-        'database': DATABASE_PATH,
-        'artwork_cache': ARTWORK_CACHE_DIR,
-        'previews_cache': PREVIEWS_DIR,
-        'audd_configured': bool(AUDD_API_TOKEN),
-        'audd_auto_enabled': AUDD_AUTO_ENABLED,
-        'audd_daily_cap': AUDD_DAILY_CAP,
-        'audd_cooldown_days': AUDD_COOLDOWN_DAYS,
-        'discogs_configured': bool(DISCOGS_TOKEN),
-        'max_file_size_mb': MAX_FILE_SIZE_MB,
-        'rate_limit_enabled': RATE_LIMIT_ENABLED,
-    }
 
 
 # ==================== INICIALIZACIÓN ====================

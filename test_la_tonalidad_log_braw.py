@@ -126,12 +126,9 @@ def test_una_sola_cuenta_en_los_dos_caminos():
 
 def test_el_analisis_dice_con_que_metodo_salio():
     """La sombra y la puesta al día separan el croma de antes (lineal) del de
-    hoy por este campo. Va en los dos `AnalysisResult` (CLAUDE.md: el que
-    devuelve /analyze es el de main.py)."""
+    hoy por este campo."""
     import main
-    import models
     assert 'tonalidad_metodo' in main.AnalysisResult.model_fields
-    assert 'tonalidad_metodo' in models.AnalysisResult.model_fields
     with open('main.py', encoding='utf-8') as fh:
         src = fh.read()
     assert 'tonalidad_metodo=tonalidad_metodo,' in src            # el corto

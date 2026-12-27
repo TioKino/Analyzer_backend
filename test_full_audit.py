@@ -21,10 +21,9 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from fastapi.testclient import TestClient
 from main import app, db
-from models import AnalysisResult, KEY_TO_CAMELOT
+from main import AnalysisResult, KEY_TO_CAMELOT
 from validation import (
-    sanitize_string, validate_camelot, validate_key,
-    ValidationError, SimpleRateLimiter,
+    sanitize_string, ValidationError, RateLimiter,
 )
 
 
@@ -208,13 +207,13 @@ class TestA015_RateLimiting:
     """A-015: Rate limiting funciona"""
 
     def test_rate_limiter_blocks_after_limit(self):
-        limiter = SimpleRateLimiter(max_requests=5)
+        limiter = RateLimiter(max_requests=5)
         for _ in range(5):
             limiter.is_allowed("test-client-flood")
         assert limiter.is_allowed("test-client-flood") is False
 
     def test_different_clients_independent(self):
-        limiter = SimpleRateLimiter(max_requests=3)
+        limiter = RateLimiter(max_requests=3)
         for _ in range(3):
             limiter.is_allowed("client-A")
         assert limiter.is_allowed("client-A") is False
@@ -360,8 +359,9 @@ class TestR004_CachedAnalysisExtraFields:
         assert result.bpm == 128.0
         assert result.genre == "Techno"
 
-    def test_model_config_extra_ignore(self):
-        assert AnalysisResult.model_config.get("extra") == "ignore"
+    def test_un_campo_que_no_conoce_se_ignora(self):
+        assert AnalysisResult(
+            duration=300.0, bpm=128.0, campo_de_otra_version=1).bpm == 128.0
 
 
 class TestR005_CommunityCuesTable:

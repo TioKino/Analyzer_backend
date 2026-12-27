@@ -392,12 +392,6 @@ def _guardar_foto(clave: tuple, ids: List[str]) -> str:
     return token
 
 
-def olvidar_las_fotos() -> None:
-    """Para los tests."""
-    with _cerrojo_fotos:
-        _fotos.clear()
-
-
 def _hacer_la_foto(conn, *, q, ordenes, filtros, desde, hasta, cluster) -> List[str]:
     """Los ids de lo que casa, en su orden. Solo lee `idx_tracks_catalogo`
     (y los índices de los filtros que no lleva)."""

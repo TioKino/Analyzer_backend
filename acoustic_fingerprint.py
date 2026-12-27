@@ -40,6 +40,8 @@ import threading
 import time
 from collections import OrderedDict
 
+from audio_helpers import ffmpeg_bin
+
 logger = logging.getLogger(__name__)
 
 # ============================================================================
@@ -408,12 +410,11 @@ def _transcodificar_a_wav(file_path, timeout):
     `-nostdin` porque ffmpeg se come stdin si puede y aqui corre dentro de una
     peticion; `-v error` para que su ruido no se confunda con el nuestro.
     """
-    ffmpeg_bin = os.environ.get('FFMPEG_BIN', 'ffmpeg')
     fd, destino = tempfile.mkstemp(suffix='.wav', prefix='fpcalc_')
     os.close(fd)
     try:
         out = subprocess.run(
-            [ffmpeg_bin, '-nostdin', '-v', 'error', '-y',
+            [ffmpeg_bin(), '-nostdin', '-v', 'error', '-y',
              '-i', file_path, '-ac', '1', '-ar', '16000', destino],
             capture_output=True, text=True, timeout=timeout,
         )

@@ -2924,26 +2924,6 @@ def sync_borrar_mis_datos(b: BorrarMisDatos, request: Request):
             "sync": sync_n, "memoria": memoria}
 
 
-def _init_detected_table(conn: sqlite3.Connection):
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS detected_tracks_sync (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            device_id TEXT NOT NULL,
-            artist TEXT NOT NULL,
-            title TEXT NOT NULL,
-            payload TEXT NOT NULL,
-            detected_at TEXT NOT NULL,
-            UNIQUE(device_id, artist, title)
-        );
-        CREATE INDEX IF NOT EXISTS idx_dts_device
-            ON detected_tracks_sync(device_id);
-        CREATE INDEX IF NOT EXISTS idx_dts_date
-            ON detected_tracks_sync(detected_at);
-    """)
-    _migrate_detecciones_borradas(conn)
-    conn.commit()
-
-
 @sync_router.post("/detected-track")
 @en_su_hilo
 def sync_push_detected_track(track: DetectedTrackSync):
@@ -2982,7 +2962,7 @@ def sync_push_detected_track(track: DetectedTrackSync):
 
     except (sqlite3.Error, json.JSONDecodeError, TypeError) as e:
         logger.error(f"Detected track error: {e}")
-        return {"status": "error", "message": str(e)}
+        return {"status": "error", "message": "Error interno"}
 
 
 @sync_router.get("/detected-tracks/{device_id}")
@@ -3057,7 +3037,7 @@ def sync_pull_detected_tracks(
 
     except (sqlite3.Error, json.JSONDecodeError, TypeError) as e:
         logger.error(f"Pull detected tracks error: {e}")
-        return {"tracks": [], "total": 0, "error": str(e)}
+        return {"tracks": [], "total": 0, "error": "Error interno"}
 
 
 class DeteccionBorrada(BaseModel):
@@ -3099,7 +3079,7 @@ def sync_borrar_deteccion(b: DeteccionBorrada):
         return {"status": "ok", "borradas": cur.rowcount, "borrado_at": ahora}
     except sqlite3.Error as e:
         logger.error(f"Borrar deteccion error: {e}")
-        return {"status": "error", "borradas": 0, "message": str(e)}
+        return {"status": "error", "borradas": 0, "message": "Error interno"}
 
 
 @sync_router.delete("/detected-tracks/{device_id}")
@@ -3136,7 +3116,7 @@ def sync_clear_detected_tracks(device_id: str):
         }
     except sqlite3.Error as e:
         logger.error(f"Clear detected tracks error: {e}")
-        return {"status": "error", "deleted": 0, "message": str(e)}
+        return {"status": "error", "deleted": 0, "message": "Error interno"}
 
 
 # ── Sets del modo set de Escuchar (2026-09-30) ──────────────────────────
@@ -3186,7 +3166,7 @@ def sync_push_listen_set(s: ListenSetSync):
         return {"status": "ok", "user_id": user_id}
     except (sqlite3.Error, TypeError) as e:
         logger.error(f"Set error: {e}")
-        return {"status": "error", "message": str(e)}
+        return {"status": "error", "message": "Error interno"}
 
 
 @sync_router.get("/listen-sets/{device_id}")
@@ -3214,7 +3194,7 @@ def sync_pull_listen_sets(device_id: str, limit: int = 50):
         return {"sets": sets, "total": len(sets), "server_time": _now_iso()}
     except sqlite3.Error as e:
         logger.error(f"Pull sets error: {e}")
-        return {"sets": [], "total": 0, "error": str(e)}
+        return {"sets": [], "total": 0, "error": "Error interno"}
 
 
 @sync_router.delete("/listen-set/{device_id}/{set_id}")
@@ -3231,7 +3211,7 @@ def sync_delete_listen_set(device_id: str, set_id: str):
         return {"status": "ok", "deleted": cur.rowcount}
     except sqlite3.Error as e:
         logger.error(f"Delete set error: {e}")
-        return {"status": "error", "deleted": 0, "message": str(e)}
+        return {"status": "error", "deleted": 0, "message": "Error interno"}
 
 
 # ════════════════════════════════════════════════════════════════
@@ -3685,4 +3665,3 @@ def admin_all_items(
         "limit": limit,
         "offset": offset,
     }
-

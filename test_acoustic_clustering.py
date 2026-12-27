@@ -194,18 +194,6 @@ def test_fingerprints_in_cluster_unites_versions(two_versions):
     assert 'flac' in cluster and 'mp3' in cluster
 
 
-def test_popularity_batch_rekeys_to_original(two_versions):
-    """El batch devuelve keyed por el fingerprint ORIGINAL del cliente, aunque
-    internamente agrupe por cluster."""
-    db, fp_flac, fp_mp3 = two_versions
-    db.rate_track(fp_flac, 'devA', 5)
-    out = db.get_track_popularity_batch([fp_flac, fp_mp3])
-    # Ambos fingerprints originales presentes, con los datos del cluster.
-    assert fp_flac in out and fp_mp3 in out
-    assert out[fp_flac]['total_ratings'] == 1
-    assert out[fp_mp3]['total_ratings'] == 1
-
-
 # ── Metadata: la fuente mas fiable del cluster gana ──────────────────
 
 def _save_analyzed(db, track_id, raw, fingerprint, bpm, bpm_source,

@@ -1,6 +1,6 @@
 """Tests para consensus comunitario numerico (Fase 5).
 
-Cubre normalize_bpm_to_canonical, camelot_to_key, validacion + persistencia
+Cubre normalize_bpm_to_canonical, validacion + persistencia
 de bpm/energy/year via /community/override, y mediana en
 get_community_consensus_numeric.
 
@@ -28,7 +28,6 @@ def _isolated_db():
 
 
 from bpm_utils import normalize_bpm_to_canonical  # noqa: E402
-from main import KEY_TO_CAMELOT, camelot_to_key  # noqa: E402
 
 
 # ============================================================================
@@ -83,42 +82,6 @@ class TestNormalizeBpmToCanonical:
         result = normalize_bpm_to_canonical(127.85)
         # Aceptar cualquier 1-decimal alrededor del valor.
         assert abs(result - 127.85) < 0.1
-
-
-# ============================================================================
-# camelot_to_key
-# ============================================================================
-
-class TestCamelotToKey:
-    """Verifica el mapeo inverso Camelot -> nota cruda."""
-
-    def test_inverse_of_key_to_camelot(self):
-        # Todas las keys de KEY_TO_CAMELOT deben hacer round-trip.
-        for k, c in KEY_TO_CAMELOT.items():
-            assert camelot_to_key(c) == k, f"Round-trip falla para {k}->{c}->{camelot_to_key(c)}"
-
-    def test_8b_is_c_major(self):
-        assert camelot_to_key('8B') == 'C'
-
-    def test_8a_is_a_minor(self):
-        assert camelot_to_key('8A') == 'Am'
-
-    def test_case_insensitive(self):
-        assert camelot_to_key('8b') == 'C'
-        assert camelot_to_key('8a') == 'Am'
-
-    def test_strips_whitespace(self):
-        assert camelot_to_key(' 8B ') == 'C'
-
-    def test_invalid_raises(self):
-        with pytest.raises(ValueError):
-            camelot_to_key('99Z')
-        with pytest.raises(ValueError):
-            camelot_to_key('hello')
-        with pytest.raises(ValueError):
-            camelot_to_key('')
-        with pytest.raises(ValueError):
-            camelot_to_key(None)
 
 
 # ============================================================================

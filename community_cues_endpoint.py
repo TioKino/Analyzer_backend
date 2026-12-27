@@ -499,7 +499,7 @@ def register_community_endpoints(app, db):
 
         except sqlite3.Error as e:
             logger.error(f"Error saving community cues: {e}")
-            return {"status": "error", "message": str(e)}
+            return {"status": "error", "message": "Error interno"}
 
     @app.post("/community/cues/batch", response_model=dict)
     def upload_community_cues_batch(upload: CueBatchUpload,

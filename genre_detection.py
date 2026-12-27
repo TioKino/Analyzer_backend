@@ -18,6 +18,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from config import MUSICBRAINZ_USER_AGENT
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -230,7 +232,7 @@ class GenreDetector:
             # de ese artista (ver `_grabacion_que_casa`).
             'limit': 5
         }
-        headers = {'User-Agent': 'DJAnalyzerPro/2.3 (contact@djanalyzer.pro)'}
+        headers = {'User-Agent': MUSICBRAINZ_USER_AGENT}
 
         response = None
         for attempt in range(2):
@@ -332,59 +334,3 @@ class GenreDetector:
         # 3. Sin match
         return genre.title()
     
-    def detect_genre(self, artist: str, title: str, 
-                    collective_genre: Optional[str] = None,
-                    spectral_genre: str = "Electronic") -> dict:
-        """
-        Detectar género con sistema de prioridades
-        
-        Prioridad:
-        1. Memoria colectiva (correcciones de usuarios)
-        2. Discogs (más específico para electrónica)
-        3. MusicBrainz
-        4. Análisis espectral
-        """
-        
-        # 1. Memoria colectiva (máxima prioridad)
-        if collective_genre:
-            return {
-                'genre': collective_genre,
-                'confidence': 1.0,
-                'source': 'collective_memory'
-            }
-        
-        # 2. Discogs (mejor para electrónica)
-        discogs_result = self.get_discogs_genre(artist, title)
-        if discogs_result:
-            return discogs_result
-        
-        # 3. MusicBrainz
-        mb_result = self.get_musicbrainz_info(artist, title)
-        if mb_result and mb_result.get('genre'):
-            return mb_result
-        
-        # 4. Fallback: Análisis espectral
-        return {
-            'genre': spectral_genre,
-            'confidence': 0.5,
-            'source': 'spectral_analysis'
-        }
-
-
-def get_all_genres() -> list:
-    """Retorna lista de todos los géneros normalizados únicos"""
-    return sorted(list(set(GENRE_MAP.values())))
-
-
-def get_genre_count() -> int:
-    """Retorna el número total de géneros únicos"""
-    return len(set(GENRE_MAP.values()))
-
-
-def search_genres(query: str) -> list:
-    """Busca géneros que contengan el texto dado"""
-    if not query:
-        return []
-    query_lower = query.lower()
-    all_genres = set(GENRE_MAP.values())
-    return sorted([g for g in all_genres if query_lower in g.lower()])

@@ -8,8 +8,7 @@ Estructura:
 - database.py - Gestin de SQLite
 - genre_detection.py - Deteccin de g(c)nero con mltiples fuentes
 - artwork_and_cuepoints.py - Extraccin artwork + cue points
-- similar_tracks_endpoint.py - Bsqueda de tracks similares
-- api_config.py / config.py - Configuracin
+- config.py - Configuracin
 """
 
 from datetime import datetime, timezone
@@ -26,7 +25,7 @@ from routes.community import community_router, init as init_community
 from routes.preview import preview_router, init as init_preview
 from routes.analysis_artwork import router as lookup_router, init as init_lookup
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, JSONResponse
+from fastapi.responses import Response, JSONResponse
 from fastapi.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 import anyio
@@ -143,8 +142,7 @@ if _os_log.getenv('QUIET_ASSET_LOGS', '1') not in ('0', 'false', 'False'):
     logging.getLogger('uvicorn.access').addFilter(_QuietAssetAccessFilter())
 
 from pydantic import BaseModel
-from audio_helpers import silence_native_stderr, beat_track_seguro
-from spectral_genre_classifier import classify_genre_advanced  # noqa: F401 (compat)
+from audio_helpers import ffmpeg_bin, silence_native_stderr, beat_track_seguro
 from audd_helper import (AuddNoContesta, cupo_de_render_lleno, hay_audd,
                          lo_que_dijo_audd, post_a_audd, apuntar_token_del_aparato,
                          VIAS_POR_RENDER, SERVICIOS_DE_AUDD)
@@ -169,27 +167,20 @@ from config import (
     DEBUG,
     PREVIEWS_DIR,
     ADMIN_TOKEN,
-    RATE_LIMIT_ENABLED,
     DATABASE_PATH,
     ARTWORK_CACHE_DIR as _CONFIG_ARTWORK_CACHE_DIR,
 )
 
 #  Importar mdulo de validacin
 from validation import (
-    validate_bpm_range,
-    validate_energy_range,
-    validate_limit,
     sanitize_string,
-    validate_key,
-    validate_camelot,
-    validate_track_type,
-    validate_genre,
     validate_track_id,
     check_rate_limit,
     get_client_ip,
     client_platform,
     platform_family,
     mismo_secreto,
+    TopeDelCuerpo,
     ValidationError,
 )
 
@@ -197,7 +188,7 @@ if __name__ == "__main__":
     print_config()  # Muestra configuracin al arrancar
 
 try:
-    from chunked_analyzer import ChunkedAudioAnalyzer, get_chunked_analyzer
+    from chunked_analyzer import get_chunked_analyzer
     CHUNKED_ANALYZER_ENABLED = True
     logger.info(" ChunkedAudioAnalyzer disponible para tracks largos")
 except ImportError as e:
@@ -266,7 +257,6 @@ RENDER_BACKEND_URL = os.environ.get('RENDER_BACKEND_URL', 'https://dj-analyzer-a
 # Logica de prioridad de bpm_source extraida a analysis_ranking.py para
 # que sea testeable sin importar la app entera (librosa pesado).
 from analysis_ranking import (
-    ANALYSIS_SOURCE_PRIORITY,
     get_source_priority,
     should_overwrite_analysis,
 )
@@ -637,7 +627,6 @@ from database import AnalysisDB, MIN_CUENTAS_CAMBIO_MANUAL
 # Importar funciones de artwork y cue points
 try:
     from artwork_and_cuepoints import (
-        extract_artwork_from_file,
         extract_id3_metadata,
         detect_cue_points,
         # detect_beat_grid ya NO se importa: la rejilla vive en beat_grid.py y
@@ -659,7 +648,6 @@ except ImportError:
 # Importar clasificador de géneros
 try:
     from genre_detection import GenreDetector
-    from api_config import DISCOGS_TOKEN
     genre_detector = GenreDetector(discogs_token=DISCOGS_TOKEN)
     GENRE_DETECTOR_ENABLED = True
     logger.info(f"GenreDetector inicializado (Discogs: {'S' if DISCOGS_TOKEN else 'No'})")
@@ -667,21 +655,6 @@ except ImportError as e:
     logger.info(f"genre_detection.py no encontrado: {e}")
     GENRE_DETECTOR_ENABLED = False
     genre_detector = None
-
-# Importar similar tracks
-try:
-    from similar_tracks_endpoint import (
-        SimilarTracksRequest,
-        SimilarTrackResult,
-        calculate_compatibility_score,
-        is_key_compatible,
-        CAMELOT_COMPATIBLE
-    )
-    SIMILAR_TRACKS_ENABLED = True
-except ImportError:
-    logger.info("similar_tracks_endpoint.py no encontrado")
-    SIMILAR_TRACKS_ENABLED = False
-
 
 # ==================== FLOAT SANITIZER ====================
 import math
@@ -876,6 +849,11 @@ async def block_abusive_ips(request: Request, call_next):
             return Response(status_code=499)
         raise
 
+
+# Lo que no cabe se corta antes de leerlo. Los JSON, con su tope: el mayor es un
+# lote de sincronización, que son unos megas.
+app.add_middleware(TopeDelCuerpo, maximo=MAX_UPLOAD_BYTES + 2 * 1024 * 1024,
+                   maximo_json=min(MAX_UPLOAD_BYTES, 64 * 1024 * 1024))
 
 if IS_LOCAL_ENGINE:
     @app.middleware("http")
@@ -1218,11 +1196,8 @@ from community_cues_endpoint import register_community_endpoints
 register_community_endpoints(app, db)
 
 # Endpoints de busqueda/biblioteca/track (movidos de inline a routes/search.py,
-# paso 2 del troceo de main.py). init() inyecta la BD + el mapa Camelot ANTES
-# del include_router. CAMELOT_COMPATIBLE solo existe si similar_tracks cargo;
-# si no, inyectamos {} (los endpoints siguen vivos, solo /search/compatible
-# devuelve la propia key como unica compatible — mismo fallback que el .get()).
-init_search(db, CAMELOT_COMPATIBLE if SIMILAR_TRACKS_ENABLED else {})
+# paso 2 del troceo de main.py). init() inyecta la BD ANTES del include_router.
+init_search(db)
 app.include_router(search_router)
 
 # Endpoints de comunidad (beat-grid, overrides, notes, ratings, popularity),
@@ -1345,7 +1320,7 @@ class AnalysisResult(BaseModel):
     # De qué programa de DJ sale `first_beat` ('rekordbox', 'traktor',
     # 'virtualdj'), si sale de uno. Lo escribe `_adopt_better_metadata` al
     # adoptar lo importado de la comunidad. Faltaba aquí (estaba solo en el
-    # AnalysisResult de models.py): la adopción reventaba a mitad —con el BPM
+    # modelo que ya no existe): la adopción reventaba a mitad —con el BPM
     # ya cambiado y sin la tonalidad— y el `try` de `_mejorar_con_la_comunidad`
     # se lo tragaba.
     grid_source: Optional[str] = None
@@ -1488,19 +1463,6 @@ def normalize_musical_key(raw):
     if hit:
         return hit
     return None
-
-
-def camelot_to_key(camelot: str) -> str:
-    """Convierte notacion Camelot (1A-12B) a nota cruda (C, Cm, F#, etc.).
-
-    Raises ValueError si el input es invalido (incluye None / no-str).
-    """
-    if not isinstance(camelot, str):
-        raise ValueError(f"Invalid Camelot notation: {camelot!r}")
-    norm = camelot.strip().upper()
-    if norm not in CAMELOT_TO_KEY:
-        raise ValueError(f"Invalid Camelot notation: {camelot}")
-    return CAMELOT_TO_KEY[norm]
 
 
 # ==================== HELPERS ====================
@@ -2061,33 +2023,68 @@ def _identidad_y_genero(file_path: str, fingerprint: Optional[str],
     }
 
 
+# Lo que puede ir entre corchetes o paréntesis en mayúsculas y es la VERSIÓN;
+# lo demás («[ABC123]», «(2024)», «(8A)») es ruido de una tienda o un programa.
+_VERSIONES_EN_MAYUSCULAS = {
+    'VIP', 'DUB', 'LIVE', 'EDIT', 'REMIX', 'RMX', 'MIX', 'INSTRUMENTAL',
+    'ACAPELLA', 'ACAPPELLA', 'BOOTLEG', 'REWORK', 'REFIX', 'FLIP', 'MASHUP',
+    'REMASTER', 'REMASTERED', 'DEMO', 'CLEAN', 'DIRTY', 'CLUB', 'RADIO'}
+# Artistas que empiezan por dos cifras: «50 Cent» no es la pista 50.
+_EMPIEZAN_POR_NUMERO = ('10 cc', '16 bit', '20 fingers', '21 savage',
+                        '30 seconds to mars', '50 cent', '99 souls')
+# «8A - 126 - Artista - Tema» (Mixed In Key y compañía) y «128 - Artista…».
+_PREFIJO_DE_MEZCLA = re.compile(
+    r'^\s*(?:\d{1,2}[ABabMmDd]|\d{2,3}(?:[.,]\d+)?(?:\s*bpm)?)\s+[-–—]\s+(?=\S)',
+    re.IGNORECASE)
+
+
+def _sin_el_numero_de_pista(name: str) -> str:
+    """Quita «01 - », «01. », «1-05 », «01_»… y no un número del nombre.
+
+    Con solo un espacio detrás es el número de la pista si va con cero delante
+    o son dos cifras; «808 State» y «2 Unlimited» son el artista. Hasta el
+    2026-12-27 se quitaba siempre."""
+    for patron in (r'\d{1,2}-\d{2}(?:\s*[-._]+\s*|\s+)',   # 1-05, disco y pista
+                   r'\d{1,3}(?:\s*[._)]+\s*|\s+-\s*|-\s+)',  # 01. 01_ 01 - 1)
+                   r'\d{2,3}-'):                               # 01-artista
+        m = re.match(patron + r'(?=\S)', name)
+        if m:
+            return name[m.end():]
+    m = re.match(r'^(0\d{1,2}|[1-9]\d)\s+(?=\S)', name)
+    if m and not name.lower().startswith(_EMPIEZAN_POR_NUMERO):
+        return name[m.end():]
+    return name
+
+
 def parse_filename(filename: str) -> dict:
-    name = re.sub(r'\.(mp3|wav|flac|m4a)$', '', filename, flags=re.IGNORECASE)
-    name = re.sub(r'^\d+[\s\-_.]+', '', name)
-    name = re.sub(r'[\[\(][A-Z0-9]+[\]\)]', '', name)
+    """Artista y título según el nombre del fichero (`artist` None si no se
+    puede separar)."""
+    base = re.sub(r'\.[A-Za-z0-9]{2,5}$', '', filename)
+    # «artista_-_tema_(remix)»: los guiones bajos son los espacios.
+    name = base if ' ' in base else base.replace('_', ' ')
+    while True:
+        corto = _PREFIJO_DE_MEZCLA.sub('', name, count=1)
+        if corto == name or not re.search(r'\s[-–—]\s', corto):
+            break
+        name = corto
+    name = _sin_el_numero_de_pista(name.strip())
+    name = re.sub(r'[\[(]([A-Z0-9]+)[\])]',
+                  lambda m: m[0] if m[1] in _VERSIONES_EN_MAYUSCULAS else '',
+                  name)
     name = re.sub(r'(?i)\(original mix\)|\[original mix\]', '', name)
     name = re.sub(r'(?i)\(extended\)|\[extended\]', '', name)
-    
-    artist = None
-    title = None
-    
-    if ' - ' in name:
-        parts = name.split(' - ', 1)
-        artist = parts[0].strip()
-        title = parts[1].strip()
-    elif '-' in name and len(name.split('-')) == 2:
-        parts = name.split('-', 1)
-        artist = parts[0].strip()
-        title = parts[1].strip()
-    else:
-        title = name.strip()
-    
-    if artist:
-        artist = ' '.join(artist.split())
-    if title:
-        title = ' '.join(title.split())
-    
-    return {'artist': artist, 'title': title if title else name.strip()}
+
+    # Un guion CON espacios separa; el de dentro de una palabra («Jay-Z») solo
+    # si es el único que hay.
+    partes = re.split(r'\s+[-–—]\s+', name, maxsplit=1)
+    if len(partes) < 2 and name.count('-') == 1:
+        partes = name.split('-')
+    if len(partes) == 2 and partes[0].strip() and partes[1].strip():
+        return {'artist': ' '.join(partes[0].split()),
+                'title': ' '.join(partes[1].split())}
+    return {'artist': None,
+            'title': ' '.join(name.split()) or ' '.join(base.split())}
+
 
 def detect_structure(y, sr, duration):
     segment_length = int(sr * 8)
@@ -2326,13 +2323,8 @@ def generate_preview_snippet(
         start = 0
     
     try:
-        # FFmpeg con ruta absoluta cuando FFMPEG_BIN esta seteado (lo pone
-        # local_engine.py). Evita WinError 448 en Windows 11 24H2+ cuando
-        # hay reparse points en el PATH. Fallback a 'ffmpeg' para produccion
-        # Render donde esta en PATH limpio.
-        ffmpeg_bin = os.environ.get('FFMPEG_BIN', 'ffmpeg')
         cmd = [
-            ffmpeg_bin, '-y',
+            ffmpeg_bin(), '-y',
             '-ss', str(round(start, 2)),
             '-i', file_path,
             '-t', '6',
@@ -2431,7 +2423,8 @@ def robust_audio_load(file_path: str, sr: int = 44100, mono: bool = True):
         wav_path = file_path + '.dec.wav'
         try:
             subprocess.run(
-                ['ffmpeg', '-v', 'error', '-y', '-i', file_path,
+                [ffmpeg_bin(), '-nostdin', '-v', 'error', '-y', '-i', file_path,
+                 '-map', '0:a:0', '-vn',
                  '-ac', '1' if mono else '2', '-ar', str(sr), wav_path],
                 capture_output=True, timeout=180, check=True,
             )
@@ -2453,14 +2446,15 @@ def duracion_del_audio(file_path: str) -> float:
         with silence_native_stderr():
             return librosa.get_duration(path=file_path)
     except Exception:
-        # soundfile no soporta mp3 nativo en algunos entornos; ffprobe fallback
+        # Lo que soundfile no abre (.m4a). Lo dice ffmpeg al mirar el fichero:
+        # sin ffprobe, que el motor local no lo lleva.
         try:
             proc = subprocess.run(
-                ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-                 '-of', 'csv=p=0', file_path],
-                capture_output=True, text=True, timeout=30
+                [ffmpeg_bin(), '-nostdin', '-hide_banner', '-i', file_path],
+                capture_output=True, text=True, errors='replace', timeout=30
             )
-            return float(proc.stdout.strip() or '0')
+            m = re.search(r'Duration: (\d+):(\d+):(\d+(?:\.\d+)?)', proc.stderr)
+            return (int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])) if m else 0.0
         except Exception:
             return 0.0
 
@@ -3979,13 +3973,11 @@ def _preprocess_audio_for_recognition(input_path: str, output_path: str, strateg
     """
     import subprocess
     try:
-        # Ver comentario en generate_preview_snippet sobre FFMPEG_BIN.
-        ffmpeg_bin = os.environ.get('FFMPEG_BIN', 'ffmpeg')
         if strategy == "normalize":
             # Normalizar volumen + filtro high-pass a 80Hz (elimina ruido de ambiente/aire acondicionado)
             # + limitar frecuencias altas innecesarias para fingerprinting
             cmd = [
-                ffmpeg_bin, '-y', '-t', str(SEGUNDOS_PARA_RECONOCER), '-i', input_path,
+                ffmpeg_bin(), '-y', '-t', str(SEGUNDOS_PARA_RECONOCER), '-i', input_path,
                 '-af', 'highpass=f=80,lowpass=f=16000,loudnorm=I=-16:TP=-1.5:LRA=11,silenceremove=start_periods=1:start_silence=0.5:start_threshold=-40dB:stop_periods=-1:stop_silence=0.3:stop_threshold=-40dB',
                 '-ar', '44100', '-ac', '1',
                 '-acodec', 'pcm_s16le',
@@ -3995,7 +3987,7 @@ def _preprocess_audio_for_recognition(input_path: str, output_path: str, strateg
             # Filtrado más agresivo: banda 200-8000Hz (rango vocal/melódico principal),
             # compresión dinámica fuerte para igualar volúmenes, normalización
             cmd = [
-                ffmpeg_bin, '-y', '-t', str(SEGUNDOS_PARA_RECONOCER), '-i', input_path,
+                ffmpeg_bin(), '-y', '-t', str(SEGUNDOS_PARA_RECONOCER), '-i', input_path,
                 '-af', 'highpass=f=200,lowpass=f=8000,acompressor=threshold=-20dB:ratio=6:attack=5:release=50,loudnorm=I=-14:TP=-1:LRA=7,silenceremove=start_periods=1:start_silence=0.3:start_threshold=-35dB:stop_periods=-1:stop_silence=0.2:stop_threshold=-35dB',
                 '-ar', '44100', '-ac', '1',
                 '-acodec', 'pcm_s16le',
@@ -4004,7 +3996,7 @@ def _preprocess_audio_for_recognition(input_path: str, output_path: str, strateg
         else:  # raw_wav
             # Solo convertir a WAV sin procesamiento
             cmd = [
-                ffmpeg_bin, '-y', '-t', str(SEGUNDOS_PARA_RECONOCER), '-i', input_path,
+                ffmpeg_bin(), '-y', '-t', str(SEGUNDOS_PARA_RECONOCER), '-i', input_path,
                 '-ar', '44100', '-ac', '1',
                 '-acodec', 'pcm_s16le',
                 output_path
@@ -4074,7 +4066,7 @@ def _audd_clip_if_large(audio_path: str, threshold_mb: float = 4.0) -> Optional[
             # arrastraria la imagen y una caratula corrupta tumbaria el recorte
             # — y aqui el fallo seria MUDO (returncode != 0 → se envia el
             # fichero entero a AudD, que responde 413), no un error en el log.
-            cmd = ['ffmpeg', '-y'] + seek + ['-i', audio_path,
+            cmd = [ffmpeg_bin(), '-y'] + seek + ['-i', audio_path,
                    '-map', '0:a:0', '-vn', '-ac', '1',
                    '-ar', '22050', '-b:a', '128k', '-t', '20', clip_path]
             r = _sp.run(cmd, capture_output=True, timeout=30)
@@ -5984,20 +5976,7 @@ def _backfill_audio_de(tmp_path):
 
 # ==================== ENDPOINTS DE BUSQUEDA / BIBLIOTECA / TRACK ====================
 # Movidos a routes/search.py (paso 2 del troceo de main.py). Se montan via
-# init_search(db, CAMELOT_COMPATIBLE) + app.include_router(search_router) arriba.
-
-# ==================== ENDPOINTS SIMILAR TRACKS ====================
-#
-# `POST /similar-tracks` y `GET /similar-tracks/{id}` se quitaron el 2026-11-12
-# (auditoría, S6). El cliente tuvo `ApiService.searchSimilarTracks` desde el
-# primer commit y no lo llamó nadie nunca: «Suggest» se calcula en el aparato,
-# con la biblioteca del DJ (`SmartSuggestEngine`). Lo que hacía la ruta era
-# cargar 5.000 filas de `tracks` con su `analysis_json` en CADA petición,
-# anónima y dentro del event loop, y devolver nombres de fichero de otros.
-# `similar_tracks_endpoint.py` se queda: su `calculate_compatibility_score`
-# tiene tests y `CAMELOT_COMPATIBLE` sale de ahí.
-
-# ==================== INFO ====================
+# init_search(db) + app.include_router(search_router) arriba.
 
 # ==================== PREVIEW / ARTWORK BATCH ====================
 # Movidos a routes/preview.py (paso 4 del troceo de main.py). Se montan via
@@ -6015,7 +5994,6 @@ async def root():
         "modules": {
             "artwork": ARTWORK_ENABLED,
             "genre_detector": GENRE_DETECTOR_ENABLED,
-            "similar_tracks": SIMILAR_TRACKS_ENABLED,
             "preview_snippets": True,
         },
         "features": [
@@ -6109,10 +6087,7 @@ def _salud() -> dict:
     # NO usamos subprocess.run porque en Windows 11 24H2+ lanza WinError 448
     # si algun dir del PATH tiene un reparse point (OneDrive/junctions/symlinks).
     # Basta con saber que el binario existe para el health check.
-    ffmpeg_bin = os.environ.get('FFMPEG_BIN')
-    if ffmpeg_bin and os.path.isfile(ffmpeg_bin):
-        ffmpeg_status = "available"
-    elif shutil.which('ffmpeg'):
+    if os.path.isfile(ffmpeg_bin()) or shutil.which(ffmpeg_bin()):
         ffmpeg_status = "available"
     else:
         ffmpeg_status = "not_found"
@@ -6200,6 +6175,37 @@ def _verify_admin_bearer(
         raise HTTPException(401, "Admin token requerido")
 
 
+_NO_SE_RESETEA = {
+    # Un aparato cuyo dueño pidió borrar sus datos no puede volver a subirlos.
+    'aparatos_borrados',
+    # Lo que un DJ ha pagado.
+    'pro_compras', 'pro_eventos',
+    # El alta de cada aparato y lo que ha hecho: vaciarlo convertiría a todos
+    # en altas nuevas. Se purgan solos.
+    'device_first_seen', 'events', 'analysis_errors', 'admin_resumen_diario',
+    'sync_auth_stats', 'write_auth_stats',
+}
+
+
+def _vaciar_tablas(ruta: str) -> Optional[List[str]]:
+    """Vacía las tablas de esa base (menos `_NO_SE_RESETEA`) en UNA
+    transacción y devuelve cuáles; None si la base no existe."""
+    if not ruta or not os.path.exists(ruta):
+        return None
+    conn = sqlite3.connect(ruta, timeout=30.0)
+    try:
+        tablas = [t for (t,) in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            if t not in _NO_SE_RESETEA]
+        with conn:
+            for tabla in tablas:
+                conn.execute(f'DELETE FROM "{tabla}"')
+        return tablas
+    finally:
+        conn.close()
+
+
 @app.delete("/admin/reset-database", dependencies=[Depends(_verify_admin_bearer)])
 def reset_database(
     confirm: str = Query(..., description="Escribe 'CONFIRMAR' para borrar"),
@@ -6216,15 +6222,11 @@ def reset_database(
 
     Requiere `Authorization: Bearer $ADMIN_TOKEN` y `?confirm=CONFIRMAR`.
 
-    Borra SIEMPRE:
-        analysis.db: tracks, corrections, dj_notes, community_cues,
-            community_notes, track_ratings, track_popularity,
-            beat_grid_corrections, audd_call_log, imported_values,
-            imported_recibido
-        sync.db: sync_items, device_seen, users, user_devices,
-            link_codes, detected_tracks_sync, listen_sets_sync
-        (NO `aparatos_borrados`: es lo que impide que un aparato cuyo dueño
-        pidió borrar sus datos vuelva a subirlos; ver `sync_borrar_mis_datos`)
+    Borra TODAS las tablas de `analysis.db` y `sync.db`, salvo las de
+    `_NO_SE_RESETEA` (y por qué está dicho allí). Sale del esquema, no de una
+    lista: hasta el 2026-12-27 era una lista escrita a mano, y las tablas que
+    llegaron después (los votos de la comunidad, quién analizó cada tema, el
+    gasto por Render) sobrevivían al reset.
 
     Borra SOLO con `?wipe_assets=true`:
         Filesystem: ARTWORK_CACHE_DIR, PREVIEWS_DIR (.mp3 cacheados)
@@ -6269,49 +6271,9 @@ def reset_database(
                 os.makedirs(PREVIEWS_DIR, exist_ok=True)
                 previews_cleared = True
 
-        # ── Wipe analysis DB ──
-        analysis_tables = (
-            "tracks", "corrections", "dj_notes",
-            "community_cues", "community_notes",
-            "track_ratings", "track_popularity",
-            "beat_grid_corrections", "audd_call_log", "imported_values",
-            "imported_recibido",
-            "audd_motor_local", "identidad_verificada", "audd_no_hizo_falta",
-        )
-        conn = sqlite3.connect(db.db_path, timeout=30.0)
-        conn.execute("PRAGMA busy_timeout=30000")
-        c = conn.cursor()
-        cleared_analysis = []
-        for table in analysis_tables:
-            try:
-                c.execute(f"DELETE FROM {table}")
-                cleared_analysis.append(table)
-            except sqlite3.OperationalError:
-                pass  # Tabla no existe en BDs antiguas — skip silencioso
-        conn.commit()
-        conn.close()
-
-        # ── Wipe sync DB ──
-        sync_db_path = os.environ.get("SYNC_DB_PATH", "/data/sync.db")
-        sync_tables = (
-            "sync_items", "device_seen", "bloques_servidos", "users",
-            "user_devices", "link_codes", "detected_tracks_sync",
-            "listen_sets_sync",
-        )
-        cleared_sync = []
-        sync_cleared = False
-        if os.path.exists(sync_db_path):
-            sync_conn = sqlite3.connect(sync_db_path, timeout=30.0)
-            sync_conn.execute("PRAGMA busy_timeout=30000")
-            for table in sync_tables:
-                try:
-                    sync_conn.execute(f"DELETE FROM {table}")
-                    cleared_sync.append(table)
-                except sqlite3.OperationalError:
-                    pass
-            sync_conn.commit()
-            sync_conn.close()
-            sync_cleared = True
+        cleared_analysis = _vaciar_tablas(db.db_path)
+        cleared_sync = _vaciar_tablas(_sync_endpoints._DB_PATH)
+        sync_cleared = cleared_sync is not None
 
         return {
             "status": "ok",

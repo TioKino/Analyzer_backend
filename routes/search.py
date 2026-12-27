@@ -1,21 +1,8 @@
 """
 Search, library and single-track endpoints for DJ Analyzer Pro API.
 
-PASO 2 del troceo de main.py (review 2026-06-29). Estos endpoints
-(/search-analyzed, /library/all, /track/{id}) eran inline en
-main.py; aqui se mueven VERBATIM (mismo comportamiento, sin cambio de
-logica) a un router montado con `include_router`. Las dependencias que
-antes eran globales de main.py se inyectan via `init(database, camelot_compatible)`:
-
-  - `db`: la instancia AnalysisDB (analysis.db).
-  - `CAMELOT_COMPATIBLE`: el dict de keys compatibles (vive en
-    similar_tracks_endpoint.py, opcional — si ese modulo no carga,
-    main.py inyecta {}).
-
-A diferencia de los 5 modulos muertos que se borraron en el paso 1
-(#28), ESTE router SI se monta: main.py hace `init(...)` +
-`app.include_router(search_router)` y BORRA los endpoints inline. No hay
-duplicacion stale (la causa del doble incidente de /admin/reset-database).
+PASO 2 del troceo de main.py (review 2026-06-29). main.py hace `init(db)` y
+`app.include_router(search_router)`.
 """
 
 import json
@@ -55,18 +42,13 @@ def _require_admin(request: Request) -> None:
 
 # ── Dependencias inyectadas desde main.py ────────────────────
 db = None
-CAMELOT_COMPATIBLE = {}
 
 
-def init(database, camelot_compatible=None):
-    """Inyecta la instancia de BD y el mapa Camelot desde main.py.
-
-    Debe llamarse ANTES de `app.include_router(search_router)`.
-    """
-    global db, CAMELOT_COMPATIBLE
+def init(database):
+    """Inyecta la instancia de BD desde main.py. Debe llamarse ANTES de
+    `app.include_router(search_router)`."""
+    global db
     db = database
-    if camelot_compatible is not None:
-        CAMELOT_COMPATIBLE = camelot_compatible
 
 
 # ── Router ───────────────────────────────────────────────────
@@ -253,6 +235,8 @@ def _aplanar(track_dict: Optional[dict]) -> Optional[dict]:
     para el cliente, sin que tenga que re-parsear un blob."""
     if not track_dict:
         return None
+    # Ni el nombre del fichero: es el del último DJ que lo analizó, y esta
+    # ficha la puede pedir cualquiera. Ninguna versión de la app lo lee.
     crudo = track_dict.pop('analysis_json', None)
     if crudo:
         try:
@@ -262,6 +246,7 @@ def _aplanar(track_dict: Optional[dict]) -> Optional[dict]:
         except (json.JSONDecodeError, TypeError) as e:
             logger.warning("analysis_json corrupto en track %s: %s",
                            track_dict.get('id'), e)
+    track_dict.pop('filename', None)
     return track_dict
 
 
