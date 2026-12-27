@@ -1,18 +1,18 @@
 """
-Tests de parse_filename (audio_helpers).
+Tests de parse_filename.
 
 Bug objetivo: la regex de extension solo cubria mp3|wav|flac|m4a, asi que los
 otros formatos soportados (aac, ogg, aiff/aif, opus, wma) dejaban la extension
 pegada al titulo ("Domino.aiff"), ensuciando lo mostrado y empeorando el match
 en AudD/Discogs.
 
-audio_helpers importa librosa a nivel modulo, asi que esto corre en CI (donde
-librosa esta instalado), igual que el resto de la suite del backend.
+Hasta el 2026-12-27 esto probaba una copia de `audio_helpers` que no llamaba
+nadie; la de verdad es la de `main`.
 """
 
 import pytest
 
-from audio_helpers import parse_filename
+from main import parse_filename
 
 
 @pytest.mark.parametrize("ext", [
@@ -39,7 +39,7 @@ def test_artist_title_split():
 def test_no_separator_is_title_only():
     out = parse_filename("just_a_track.mp3")
     assert out["artist"] is None
-    assert out["title"] == "just_a_track"
+    assert out["title"] == "just a track"
 
 
 def test_leading_track_number_stripped():

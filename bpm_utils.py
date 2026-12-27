@@ -8,68 +8,10 @@ Render (Cloudflare WAF) y desde IPs residenciales sin browser real;
 0 de 84 tracks tenian bpm_source='beatport'.
 """
 import math
-import numpy as np
-import librosa
 import logging
 
 logger = logging.getLogger(__name__)
 
-
-
-def try_bpm_double_half(y, sr, original_bpm: float, bpm_confidence: float, onset_env=None) -> float:
-    """
-    Si la confianza del BPM es baja, probar con doble y mitad.
-    """
-    if bpm_confidence > 0.7:
-        return original_bpm
-
-    candidates = [original_bpm]
-
-    double_bpm = original_bpm * 2
-    half_bpm = original_bpm / 2
-
-    if 60 <= double_bpm <= 200:
-        candidates.append(double_bpm)
-    if 60 <= half_bpm <= 200:
-        candidates.append(half_bpm)
-
-    if len(candidates) == 1:
-        return original_bpm
-
-    if onset_env is None:
-        onset_env = librosa.onset.onset_strength(y=y, sr=sr)
-
-    best_bpm = original_bpm
-    best_score = -1
-
-    # La autocorrelacion del onset_env NO depende de `bpm` (es loop-invariante):
-    # antes se recalculaba dentro del bucle hasta 3 veces. np.correlate(a, a,
-    # 'full') es O(n^2) sobre miles de frames, asi que computarla una sola vez
-    # ahorra 2/3 del coste en el path de correccion (tracks de baja confianza).
-    autocorr = np.correlate(onset_env, onset_env, mode='full')
-    center = len(autocorr) // 2
-
-    for bpm in candidates:
-        try:
-            beat_interval = 60.0 / bpm
-            beat_frames = int(beat_interval * sr / 512)
-
-            if beat_frames <= 0 or beat_frames >= len(onset_env):
-                continue
-
-            idx = center + beat_frames
-            if idx < len(autocorr):
-                score = autocorr[idx]
-                if score > best_score:
-                    best_score = score
-                    best_bpm = bpm
-        except Exception:
-            continue
-
-    if best_bpm != original_bpm:
-        logger.info(f"[BPM] Correccion double/half: {original_bpm:.1f} -> {best_bpm:.1f}")
-
-    return best_bpm
 
 
 def normalize_bpm_to_canonical(bpm: float) -> float:

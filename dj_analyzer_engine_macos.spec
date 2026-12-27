@@ -49,55 +49,22 @@ scipy_datas, scipy_binaries, scipy_hiddenimports = collect_all('scipy')
 soundfile_datas, soundfile_binaries, soundfile_hiddenimports = collect_all('soundfile')
 numpy_datas, numpy_binaries, numpy_hiddenimports = collect_all('numpy')
 
-# Modulos locales del proyecto (no son packages, son .py sueltos).
-local_modules = [
-    'main.py',
-    'config.py',
-    'database.py',
-    'models.py',
-    'validation.py',
-    'artwork_and_cuepoints.py',
-    'audd_helper.py',
-    'audio_helpers.py',
-    'bpm_utils.py',
-    'genre_detection.py',
-    'spectral_genre_classifier.py',
-    'acoustic_fingerprint.py',
-    'chunked_analyzer.py',
-    'similar_tracks_endpoint.py',
-    'sync_endpoints.py',
-    'api_config.py',
-    'community_cues_endpoint.py',
-]
+# Los modulos del servidor: los .py de esta carpeta que no son pruebas, y los de
+# routes/. Hasta el 2026-12-27 eran listas a mano, y un modulo borrado se quedaba
+# en ellas mientras que uno nuevo no entraba.
+local_modules = sorted(
+    f for f in os.listdir('.')
+    if f.endswith('.py') and not f.startswith('test_') and f != 'conftest.py')
+route_modules = sorted(
+    'routes/' + f for f in os.listdir('routes') if f.endswith('.py'))
+nuestros = [m[:-3] for m in local_modules] + ['routes'] + [
+    m[:-3].replace('/', '.') for m in route_modules
+    if not m.endswith('__init__.py')]
 
-route_modules = [
-    'routes/__init__.py',
-    'routes/admin_panel.py',
-    'routes/community.py',
-    'routes/preview.py',
-    'routes/search.py',
-]
 
 datas = []
-for mod in local_modules:
-    if os.path.exists(mod):
-        datas.append((mod, '.'))
-for mod in route_modules:
-    if os.path.exists(mod):
-        datas.append((mod, 'routes' if 'routes/' in mod else '.'))
-
-# Detector de podredumbre: las listas de arriba se filtran con os.path.exists,
-# asi que un modulo borrado del repo desaparece del bundle EN SILENCIO y su
-# entrada se queda aqui para siempre. Asi se acumularon 5 referencias muertas
-# (beatport, search_analyzed_endpoint, routes/admin, routes/library,
-# routes/media) sin que ningun build se quejara. Esto no rompe nada: solo
-# imprime la lista al compilar para que se vea y se limpie.
-_faltan = [m for m in local_modules + route_modules if not os.path.exists(m)]
-if _faltan:
-    print("[SPEC] AVISO: estos modulos estan listados pero NO existen; "
-          "quitalos de local_modules/route_modules y de hiddenimports:")
-    for _m in _faltan:
-        print(f"[SPEC]   - {_m}")
+datas += [(mod, '.') for mod in local_modules]
+datas += [(mod, 'routes') for mod in route_modules]
 
 if os.path.isdir('data'):
     for f in os.listdir('data'):
@@ -210,6 +177,7 @@ a = Analysis(
         'starlette.middleware',
         'pydantic',
         'multipart',
+        'python_multipart',
 
         # Audio
         'librosa',
@@ -255,33 +223,7 @@ a = Analysis(
         'pathlib',
         'random',
         'string',
-
-        # Modulos locales
-        'main',
-        'config',
-        'database',
-        'models',
-        'validation',
-        'artwork_and_cuepoints',
-        'audd_helper',
-        'audio_helpers',
-        'bpm_utils',
-        'genre_detection',
-        'spectral_genre_classifier',
-        'acoustic_fingerprint',
-        'chunked_analyzer',
-        'similar_tracks_endpoint',
-        'sync_endpoints',
-        'api_config',
-        'community_cues_endpoint',
-
-        # Routes
-        'routes',
-        'routes.admin_panel',
-        'routes.community',
-        'routes.preview',
-        'routes.search',
-    ] + librosa_hiddenimports + scipy_hiddenimports + soundfile_hiddenimports + numpy_hiddenimports,
+    ] + nuestros + librosa_hiddenimports + scipy_hiddenimports + soundfile_hiddenimports + numpy_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
