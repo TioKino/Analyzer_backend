@@ -1463,20 +1463,9 @@ class AnalysisDB:
         """
         if not fingerprint:
             return fingerprint
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute(
-                'SELECT acoustic_id FROM tracks WHERE fingerprint = ? OR id = ? '
-                'LIMIT 1',
-                (fingerprint, fingerprint),
-            )
-            row = c.fetchone()
-            if row and row['acoustic_id']:
-                return row['acoustic_id']
-            return fingerprint
-        finally:
-            conn.close()
+        # La misma regla que el lote: con dos filas del mismo audio y el grupo
+        # en una sola, preguntar de una en una daba a veces la otra clave.
+        return self.canonical_community_keys([fingerprint])[fingerprint]
 
     def _tracks_por_huella_o_id(self, c, columnas: str, fps: List[str],
                                 extra: str = ''):
@@ -2695,18 +2684,30 @@ class AnalysisDB:
     def save_community_note(self, fingerprint: str, device_id: str,
                             note_text: str, display_name: str = 'DJ',
                             note_type: str = 'general') -> int:
+        """Guarda la nota y devuelve su id.
+
+        Repetir la misma nota la deja como estaba, con su id, sus votos y sus
+        denuncias. Era un `INSERT OR REPLACE`, que borra la fila y crea otra:
+        una nota oculta por tres denuncias volvía a verse con solo reenviarla.
+        """
         from datetime import datetime
         fingerprint = self.canonical_community_key(fingerprint)
         conn = self._open_conn()
         try:
             c = conn.cursor()
             c.execute('''
-                INSERT OR REPLACE INTO community_notes
+                INSERT INTO community_notes
                 (fingerprint, device_id, display_name, note_text, note_type, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(fingerprint, device_id, note_text) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    note_type = excluded.note_type
             ''', (fingerprint, device_id, display_name, note_text, note_type,
                   datetime.utcnow().isoformat()))
-            note_id = c.lastrowid
+            note_id = c.execute(
+                'SELECT id FROM community_notes '
+                'WHERE fingerprint = ? AND device_id = ? AND note_text = ?',
+                (fingerprint, device_id, note_text)).fetchone()['id']
             conn.commit()
             return note_id
         finally:

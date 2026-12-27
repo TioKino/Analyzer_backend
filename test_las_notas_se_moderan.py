@@ -228,6 +228,27 @@ class TestSeDenuncianYNoLlevanEnlaces:
                             "oculta": True}
         assert client.get(f"/community/notes/{fp}").json()["notes"] == []
 
+    def test_reenviarla_no_la_devuelve_ni_le_quita_sus_votos(self, client, app_mod):
+        fp = _fp()
+        nota = _nota(client, fp, "lo mismo", aparato="el-autor",
+                     ip="203.0.113.75").json()["note_id"]
+        client.post(f"/community/notes/{nota}/upvote?device_id=otro-dj")
+        for quien in ("a", "b", "c"):
+            client.post(f"/community/notes/{nota}/denunciar?device_id={quien}")
+        assert client.get(f"/community/notes/{fp}").json()["notes"] == []
+
+        otra = _nota(client, fp, "lo mismo", aparato="el-autor",
+                     ip="203.0.113.75").json()["note_id"]
+
+        assert otra == nota
+        assert client.get(f"/community/notes/{fp}").json()["notes"] == []
+        conn = app_mod.db._open_conn()
+        try:
+            assert conn.execute("SELECT upvotes FROM community_notes WHERE id = ?",
+                                (nota,)).fetchone()[0] == 1
+        finally:
+            conn.close()
+
     def test_el_panel_las_ve_con_sus_denuncias(self, client, monkeypatch):
         monkeypatch.setenv("ADMIN_TOKEN", "tok-secreto")
         fp = _fp()

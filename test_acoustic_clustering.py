@@ -121,6 +121,23 @@ def test_unknown_fingerprint_falls_back_to_itself(db):
     assert db.canonical_community_key('nunca_visto') == 'nunca_visto'
 
 
+def test_de_una_en_una_da_lo_mismo_que_el_lote(db):
+    # El mismo audio en dos filas (el id viejo y el de hoy) y el grupo en una.
+    _analyze_and_save(db, 'con-grupo', _rand_fp(seed=5), fingerprint='md5-doble')
+    _analyze_and_save(db, 'sin-grupo', _rand_fp(seed=6), fingerprint='md5-doble')
+    conn = db._open_conn()
+    try:
+        # La que no tiene grupo, la primera que encuentra la búsqueda.
+        conn.execute("UPDATE tracks SET acoustic_id = NULL WHERE id = 'sin-grupo'")
+        conn.execute("UPDATE tracks SET rowid = -1 WHERE id = 'sin-grupo'")
+        conn.commit()
+    finally:
+        conn.close()
+    lote = db.canonical_community_keys(['md5-doble'])['md5-doble']
+    assert lote != 'md5-doble'
+    assert db.canonical_community_key('md5-doble') == lote
+
+
 def test_track_without_acoustic_id_falls_back(db):
     """Track analizado antes de la feature (sin acoustic_id) -> fallback al
     fingerprint, sin romper nada."""
