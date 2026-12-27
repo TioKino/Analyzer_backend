@@ -100,3 +100,14 @@ def test_analizar_en_render_cuenta_tambien_los_aciertos_de_cache(app_mod, monkey
         c.post('/analyze', files={'file': ('x.mp3', b'abc', 'audio/mpeg')},
                headers={'X-Device-Id': aparato})
     assert app_mod.db.get_track_popularity(fp)['dj_count'] == 2
+
+
+def test_los_aparatos_de_un_dj_son_un_dj(tmp_path):
+    """«Lo tienen N DJs» son personas: el Mac, el PC y el móvil de uno, uno."""
+    from database import AnalysisDB
+
+    db = AnalysisDB(str(tmp_path / 'p.db'))
+    db.cuentas_de = lambda ids: {i: 'ana' for i in ids if i.startswith('ana')}
+    for aparato in ('ana-mac', 'ana-pc', 'ana-movil', 'luis', 'sin-cuenta'):
+        db.registrar_analista('f' * 32, aparato)
+    assert db.get_track_popularity('f' * 32)['dj_count'] == 3

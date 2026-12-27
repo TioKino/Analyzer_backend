@@ -1377,7 +1377,7 @@ class AnalysisDB:
         """
         from acoustic_fingerprint import (
             MATCH_THRESHOLD, decode_raw, decode_raw_np, hamming_distance,
-            huella_que_no_dice_nada,
+            huella_que_no_dice_nada, las_que_pueden_ser,
         )
         if not raw_ints:
             return None
@@ -1405,36 +1405,38 @@ class AnalysisDB:
                     'SELECT chromaprint, acoustic_id FROM tracks '
                     'WHERE chromaprint IS NOT NULL AND acoustic_id IS NOT NULL'
                 )
-            rows = c.fetchall()
+            # La query se convierte UNA vez, y las candidatas llegan ya como
+            # arrays: construirlas desde una lista era el 97 % del coste.
+            query = raw_ints
+            try:
+                import numpy as _np
+                query = _np.asarray(raw_ints, dtype=_np.uint32)
+            except Exception:
+                pass
+
+            best_id, best_dist = None, MATCH_THRESHOLD
+            while True:
+                # Por tandas: las huellas de todos los de esa duración son
+                # decenas de MB.
+                filas = c.fetchmany(500)
+                if not filas:
+                    return best_id
+                tanda = []
+                for fila in filas:
+                    cand = decode_raw_np(fila['chromaprint'])
+                    if cand is None:
+                        cand = decode_raw(fila['chromaprint'])
+                    if cand is not None and len(cand):
+                        tanda.append((cand, fila['acoustic_id']))
+                for k in las_que_pueden_ser(query, [t[0] for t in tanda]):
+                    cand, aid = tanda[k]
+                    if huella_que_no_dice_nada(cand):
+                        continue
+                    d = hamming_distance(query, cand)
+                    if d < best_dist:
+                        best_dist, best_id = d, aid
         finally:
             conn.close()
-
-        # Camino caliente: se compara `raw_ints` contra CADA candidato de
-        # duracion similar. Convertimos la consulta a ndarray UNA vez (no una
-        # por candidato) y decodificamos cada candidato directo a ndarray, para
-        # no pagar una conversion lista->array por comparacion. Con numpy
-        # ausente, decode_raw_np devuelve None y caemos al camino de listas.
-        query = raw_ints
-        try:
-            import numpy as _np
-
-            query = _np.asarray(raw_ints, dtype=_np.uint32)
-        except Exception:  # noqa: BLE001 - sin numpy seguimos con listas
-            pass
-
-        best_id, best_dist = None, MATCH_THRESHOLD
-        for row in rows:
-            cand = decode_raw_np(row['chromaprint'])
-            if cand is None:
-                cand = decode_raw(row['chromaprint'])
-            if cand is None or len(cand) == 0:
-                continue
-            if huella_que_no_dice_nada(cand):
-                continue
-            d = hamming_distance(query, cand)
-            if d < best_dist:
-                best_dist, best_id = d, row['acoustic_id']
-        return best_id
 
     def resolve_acoustic_cluster(self, raw_ints, duration=None):
         """Devuelve el `acoustic_id` (cluster acustico) de un fingerprint.
@@ -3025,9 +3027,16 @@ class AnalysisDB:
                       (fingerprint,))
             row = c.fetchone()
             if row:
+                # «Lo tienen N DJs» son personas, no aparatos: el Mac, el PC y
+                # el móvil del mismo DJ son uno (hasta el 2026-12-27 eran tres).
+                aparatos = [r['device_id'] for r in c.execute(
+                    'SELECT device_id FROM track_analyzers WHERE fingerprint = ?',
+                    (fingerprint,))]
+                cuentas = self.cuentas_de_votantes(aparatos)
+                djs = len({cuentas.get(a, a) for a in aparatos})
                 return {
                     'analysis_count': row['analysis_count'],
-                    'dj_count': row['dj_count'],
+                    'dj_count': djs or row['dj_count'],
                     'avg_rating': round(row['avg_rating'] or 0, 1),
                     'total_ratings': row['total_ratings'] or 0,
                 }
