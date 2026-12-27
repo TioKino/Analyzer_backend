@@ -147,6 +147,7 @@ from audd_helper import (AuddNoContesta, cupo_de_render_lleno, hay_audd,
                          lo_que_dijo_audd, post_a_audd, apuntar_token_del_aparato,
                          VIAS_POR_RENDER, SERVICIOS_DE_AUDD)
 from config import (
+    SUPPORTED_FORMATS,
     AUDD_API_TOKEN,
     AUDD_AUTO_ENABLED,
     AUDD_DAILY_CAP,
@@ -626,8 +627,8 @@ from database import AnalysisDB, MIN_CUENTAS_CAMBIO_MANUAL
 
 # Importar funciones de artwork y cue points
 try:
+    from etiquetas import extract_id3_metadata
     from artwork_and_cuepoints import (
-        extract_id3_metadata,
         detect_cue_points,
         # detect_beat_grid ya NO se importa: la rejilla vive en beat_grid.py y
         # no depende de que cargue este modulo. Ver el comentario de la seccion
@@ -3212,14 +3213,11 @@ async def _recibir_audio(file: UploadFile) -> str:
     # exportan a saco) y libsndfile lo decodifica nativo; opus/wma los abre
     # ffmpeg (fallback de robust_audio_load). Su ausencia causaba 400s en
     # reales (ej. device con biblioteca AIFF rechazada track a track).
-    if not file.filename.lower().endswith(
-        ('.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg',
-         '.aiff', '.aif', '.opus', '.wma')
-    ):
+    if not file.filename.lower().endswith(SUPPORTED_FORMATS):
         raise HTTPException(
             400,
-            "Formato no soportado. Permitidos: mp3, wav, flac, m4a, aac, "
-            "ogg, aiff, aif, opus, wma",
+            "Formato no soportado. Permitidos: "
+            + ', '.join(f.lstrip('.') for f in SUPPORTED_FORMATS),
         )
 
     # Upload streaming a disco en bloques de 1 MB. ANTES hacíamos

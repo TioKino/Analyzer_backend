@@ -163,3 +163,18 @@ def test_revincular_al_mismo_usuario_no_mueve_nada(client):
 #
 # La propiedad sigue garantizada y es evidente en el SQL: la migracion filtra
 # por `WHERE user_id = <cuenta vieja>`, y '__collective__' no es ninguna cuenta.
+
+
+def test_los_intentos_fallidos_no_se_acumulan_para_siempre(monkeypatch):
+    """Solo se purgaba la IP que volvía a probar: las demás se quedaban."""
+    import time
+
+    import sync_endpoints as s
+
+    ahora = time.time()
+    monkeypatch.setattr(s, '_join_attempts', {
+        **{f'vieja-{i}': [ahora - s._JOIN_WINDOW_SEC - 5] for i in range(1500)},
+        'de-hace-un-rato': [ahora - 30],
+    })
+    s._record_join_failure('nueva')
+    assert sorted(s._join_attempts) == ['de-hace-un-rato', 'nueva']

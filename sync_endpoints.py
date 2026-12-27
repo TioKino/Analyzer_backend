@@ -977,7 +977,13 @@ def _check_join_attempts(ip: str) -> None:
 def _record_join_failure(ip: str) -> None:
     import time as _time
 
-    _join_attempts.setdefault(ip, []).append(_time.time())
+    ahora = _time.time()
+    _join_attempts.setdefault(ip, []).append(ahora)
+    # `_check_join_attempts` solo purga la IP que vuelve.
+    if len(_join_attempts) > 1000:
+        for otra in [k for k, v in _join_attempts.items()
+                     if ahora - v[-1] >= _JOIN_WINDOW_SEC]:
+            _join_attempts.pop(otra, None)
 
 
 def _is_collective(data_type: str) -> bool:
