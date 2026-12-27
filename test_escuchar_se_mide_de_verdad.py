@@ -411,13 +411,13 @@ class TestRecognize:
         assert j['artwork_url'] == f'{main.BASE_URL}/artwork/{fp}'
         assert j['backend_analysis']['artwork_url'] == j['artwork_url']
 
-    def test_la_busqueda_de_portada_nunca_va_suelta_en_el_async_def(self):
-        # La busqueda propia hace red (6 s de timeout por fuente). Dentro del
-        # handler async congela el worker entero: solo por `_guardar_deteccion`,
-        # que se llama en un hilo o como tarea de fondo.
-        src = inspect.getsource(main.recognize_audio)
-        assert 'search_artwork_online(' not in src
-        assert '_guardar_deteccion(' not in src
+    def test_corre_entera_en_un_hilo(self):
+        # Espera a ffmpeg, a AudD y a la busqueda de portada (6 s por fuente):
+        # en una corrutina congelaria el worker entero.
+        assert not inspect.iscoroutinefunction(main.recognize_audio)
+        assert not inspect.iscoroutinefunction(main.recognize_shazam)
+        assert 'search_artwork_online(' not in inspect.getsource(
+            main.recognize_audio)
 
     def test_no_pide_musicbrainz_a_audd(self):
         assert 'musicbrainz' not in inspect.getsource(main._send_to_audd).split(

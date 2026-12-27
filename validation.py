@@ -529,6 +529,14 @@ def artwork_online_allowed(client_ip: str) -> bool:
     return artwork_online_limiter.is_allowed(client_ip)
 
 
+# Los errores y los eventos que manda la app (`/client-error`,
+# `/client-event`): sin credencial, y cada uno es una fila en `analysis.db`. Un
+# aparato manda unas decenas por sesión; esto solo para un bucle.
+TELEMETRIA_MAX_POR_MIN = int(os.getenv('TELEMETRIA_MAX_POR_MIN', '240'))
+telemetria_limiter = RateLimiter(
+    max_requests=TELEMETRIA_MAX_POR_MIN, window_seconds=60)
+
+
 # ── El margen de disco de lo que se sube sin credencial ──────────────────
 #
 # Previews (`/preview/upload`) y portadas (`/artwork/upload`) se guardan con un

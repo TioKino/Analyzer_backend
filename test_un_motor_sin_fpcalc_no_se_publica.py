@@ -102,11 +102,12 @@ def test_el_abort_dice_QUE_se_rompe_y_DONDE_poner_el_binario():
 # ============================================================================
 
 def test_health_reporta_fpcalc():
-    src = _fuente('main.py')
-    i = src.find('async def health():')
-    assert i > 0, 'cambio la firma de /health'
-    cuerpo = src[i:i + 4000]
-    assert '"fpcalc"' in cuerpo, (
+    from fastapi.testclient import TestClient
+
+    import main
+
+    comprobado = TestClient(main.app).get('/health').json()['checks']
+    assert comprobado.get('fpcalc'), (
         '/health no dice el estado de fpcalc. Es el unico binario cuyo fallo es '
         'silencioso y era el unico que faltaba en los checks'
     )

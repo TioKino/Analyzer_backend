@@ -29,6 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, JSONResponse
 from fastapi.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
+import anyio
 import librosa
 import numpy as np
 
@@ -144,7 +145,8 @@ if _os_log.getenv('QUIET_ASSET_LOGS', '1') not in ('0', 'false', 'False'):
 from pydantic import BaseModel
 from audio_helpers import silence_native_stderr, beat_track_seguro
 from spectral_genre_classifier import classify_genre_advanced  # noqa: F401 (compat)
-from audd_helper import (hay_audd, post_a_audd, apuntar_token_del_aparato,
+from audd_helper import (AuddNoContesta, cupo_de_render_lleno, hay_audd,
+                         lo_que_dijo_audd, post_a_audd, apuntar_token_del_aparato,
                          VIAS_POR_RENDER, SERVICIOS_DE_AUDD)
 from config import (
     AUDD_API_TOKEN,
@@ -409,13 +411,13 @@ async def verify_write_auth(request: Request) -> bool:
             raise HTTPException(status_code=499, detail="Client disconnected")
         if not _write_signature_ok(body, signature, request.headers.get('X-Timestamp', '')):
             raise HTTPException(401, "Invalid signature")
-        _record_write_auth(True, request.url.path)
+        await run_in_threadpool(_record_write_auth, True, request.url.path)
         return True
     if REQUIRE_WRITE_AUTH and _WRITE_AUTH_SECRET:
         raise HTTPException(401, "Missing X-Signature header")
     # Se cuenta ADEMAS de loguear: el log dice que paso una vez, la tabla dice
     # cuanto pasa. La fase 2 se decide con lo segundo.
-    _record_write_auth(False, request.url.path)
+    await run_in_threadpool(_record_write_auth, False, request.url.path)
     logger.info(f"[WriteAuth] sin firma: {request.url.path} (fase 1, permitido)")
     return False
 
@@ -803,7 +805,8 @@ async def telemetry_unhandled_errors(request: Request, call_next):
             raise
         try:
             import traceback as _tb
-            db.log_analysis_error(
+            await run_in_threadpool(
+                db.log_analysis_error,
                 device_id=request.headers.get('X-Device-Id'),
                 filename=None,
                 fingerprint=None,
@@ -907,6 +910,13 @@ class ClientErrorPayload(BaseModel):
     filename: Optional[str] = None  # se hashea server-side, NUNCA se persiste literal
 
 
+def _telemetria_de_mas(request: Request) -> bool:
+    """¿Esta IP manda más telemetría de la que manda una app? Entonces no se
+    guarda, y se contesta que no: el cliente lo cuenta como perdido."""
+    from validation import telemetria_limiter
+    return not telemetria_limiter.is_allowed(get_client_ip(request))
+
+
 @app.post("/client-error")
 def report_client_error(payload: ClientErrorPayload, request: Request):
     """Recibe un error del cliente y lo persiste en analysis_errors.
@@ -919,6 +929,8 @@ def report_client_error(payload: ClientErrorPayload, request: Request):
     forma es valida, aun si el INSERT falla (no queremos que un fallo de
     telemetria desencadene otro error en el cliente).
     """
+    if _telemetria_de_mas(request):
+        return JSONResponse(status_code=202, content={"ok": False, "logged": False})
     error_class = (payload.error_class or 'Unknown')[:120]
     # Tamanos por encima del limite del schema: el cliente deberia truncar,
     # pero por defensa server-side reaplicamos.
@@ -940,9 +952,9 @@ def report_client_error(payload: ClientErrorPayload, request: Request):
 
     try:
         db.log_analysis_error(
-            device_id=request.headers.get('X-Device-Id'),
+            device_id=(request.headers.get('X-Device-Id') or '')[:128] or None,
             filename=payload.filename,
-            fingerprint=payload.fingerprint,
+            fingerprint=(payload.fingerprint or '')[:128] or None,
             error_class=error_class,
             error_msg=tagged_msg,
             traceback_str=stack,
@@ -977,6 +989,32 @@ class ClientEventPayload(BaseModel):
     reidentificado: Optional[bool] = None
 
 
+_MAX_PROPS = 2000
+
+
+def _props_en_json(props: dict) -> Optional[str]:
+    """Las propiedades de un evento en JSON, como mucho `_MAX_PROPS`
+    caracteres y siempre ENTERO: se quedan fuera las que no quepan.
+
+    Hasta el 2026-12-27 se cortaba el texto por donde cayera: un JSON a medias
+    que el panel no puede leer, o sea el evento sin ninguna propiedad (ni las
+    pérdidas, que iban al final)."""
+    def cabe(v):
+        return v[:300] if isinstance(v, str) else v
+    dentro = {}
+    texto = None
+    for clave, valor in list(props.items())[:60]:
+        try:
+            prueba = json.dumps({**dentro, str(clave)[:60]: cabe(valor)},
+                                ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            continue
+        if len(prueba) <= _MAX_PROPS:
+            dentro[str(clave)[:60]] = cabe(valor)
+            texto = prueba
+    return texto
+
+
 @app.post("/client-event")
 def report_client_event(payload: ClientEventPayload, request: Request):
     """Recibe un evento de uso del cliente y lo persiste en `events`.
@@ -984,6 +1022,8 @@ def report_client_event(payload: ClientEventPayload, request: Request):
     Espeja /client-error: fire-and-forget (202 siempre que la forma sea valida),
     device_id via header X-Device-Id, tolerante a fallos de BD. Alimenta el
     embudo del panel admin (/admin/funnel)."""
+    if _telemetria_de_mas(request):
+        return JSONResponse(status_code=202, content={"ok": False, "logged": False})
     event_name = (payload.event_name or 'unknown')[:80]
     platform = (payload.platform or '')[:20] or None
     app_version = (payload.app_version or '')[:20] or None
@@ -1002,16 +1042,14 @@ def report_client_event(payload: ClientEventPayload, request: Request):
             if n > 0:
                 limpio[str(k)[:24]] = n
         if limpio:
-            props_merged['_losses'] = limpio
+            # Delante: si algo no cabe, que no sean ellas.
+            props_merged = {'_losses': limpio, **props_merged}
     if props_merged:
-        try:
-            props_json = json.dumps(props_merged, ensure_ascii=False)[:2000]
-        except (TypeError, ValueError):
-            props_json = None
+        props_json = _props_en_json(props_merged)
 
     try:
         guardado = db.log_event(
-            device_id=request.headers.get('X-Device-Id'),
+            device_id=(request.headers.get('X-Device-Id') or '')[:128] or None,
             event_name=event_name,
             props=props_json,
             platform=platform,
@@ -1847,13 +1885,20 @@ def _cupo_de_limpiar(device_id: Optional[str]) -> Optional[dict]:
 
 
 def _lo_del_cupo_de_limpiar(ident: dict) -> dict:
-    """Lo que dice la respuesta de /analyze del cupo de «Limpiar»: el
-    motivo y el booleano de siempre si se llenó (los clientes publicados solo
-    leen esos), y el cupo entero para el aviso de Pro."""
+    """Lo que dice la respuesta de /analyze de por qué AudD no miró el tema: el
+    motivo y el booleano de siempre si se llenó el cupo de «Limpiar» (los
+    clientes publicados solo leen esos), y el cupo entero para el aviso de Pro.
+
+    Con AudD caído, el motivo empieza por `cooldown` a propósito: es lo que las
+    apps publicadas entienden como «otro día», y sin motivo daban el tema por
+    revisado y no lo volvían a ofrecer nunca."""
+    fuera = {}
+    if ident.get('audd_no_contesta'):
+        fuera['audd_skipped_reason'] = 'cooldown (AudD no contesta)'
     c = ident.get('cupo_de_limpiar')
     if not c:
-        return {}
-    fuera = {'cupo_de_limpiar': {k: c[k] for k in ('usadas', 'cupo', 'pro')}}
+        return fuera
+    fuera['cupo_de_limpiar'] = {k: c[k] for k in ('usadas', 'cupo', 'pro')}
     if c.get('lleno'):
         fuera['audd_skipped_reason'] = f"daily cap (cuenta {c['usadas']}/{c['cupo']})"
         fuera['audd_daily_cap_reached'] = True
@@ -1945,6 +1990,7 @@ def _identidad_y_genero(file_path: str, fingerprint: Optional[str],
         cupo_de_limpiar = _cupo_de_limpiar(device_id)
         if cupo_de_limpiar and cupo_de_limpiar['lleno']:
             va_audd = False
+    audd_no_contesta = False
     if va_audd:
         try:
             from audd_helper import (enrich_with_audd_if_needed,
@@ -1983,6 +2029,9 @@ def _identidad_y_genero(file_path: str, fingerprint: Optional[str],
                 # (la respuesta ya venia con esos campos). Se usa como candidata
                 # preferente en el bloque de ARTWORK de abajo.
                 audd_artwork = download_artwork_from_audd(audd_track)
+        except AuddNoContesta as e:
+            audd_no_contesta = True
+            logger.warning(f"  [AudD-auto] no contesta: {e}")
         except Exception as e:
             logger.warning(f"  [AudD-auto] error ({type(e).__name__}): {e}")
 
@@ -2008,6 +2057,7 @@ def _identidad_y_genero(file_path: str, fingerprint: Optional[str],
         'audd_isrc': audd_isrc or (verificada or {}).get('isrc'),
         'cupo_de_limpiar': cupo_de_limpiar,
         'identificado_por': identificado_por, 'album': album,
+        'audd_no_contesta': audd_no_contesta,
     }
 
 
@@ -3457,8 +3507,7 @@ def _por_que_no_corrio_audd(result: AnalysisResult, subida: _Subida,
     (`audd_skipped_reason`, `cupo_de_limpiar`): AudD no miró el tema, tenga el
     nombre que tenga. Aquí queda el TECHO total de «Limpiar» en Render
     (`LIMPIAR_AUDD_TOTAL_DIA`)."""
-    from audd_helper import (cupo_de_render_lleno, is_garbage_metadata,
-                             should_trigger_audd)
+    from audd_helper import is_garbage_metadata, should_trigger_audd
     if IS_LOCAL_ENGINE and not AUDD_API_TOKEN and cupo_de_render_lleno():
         # El motor sin token: el cupo es el que pone Render, y con él lleno
         # AudD no ha mirado el tema, tenga el nombre que tenga. Sin esto, uno
@@ -3835,6 +3884,8 @@ def _identificar(subida: _Subida, tmp_path: str) -> dict:
                     'code': 'CUPO_DE_IDENTIFICAR',
                     'cupo_de_limpiar': {k: cupo[k]
                                         for k in ('usadas', 'cupo', 'pro')}})
+            if quien['audd_no_contesta']:
+                raise HTTPException(503, "El servicio de identificación no contesta")
             return {"status": "not_found", "message": "No se pudo identificar"}
 
         artist, title = quien['artist'], quien['title']
@@ -4062,7 +4113,9 @@ def _send_to_audd(audio_path: str, api_token: str, timeout: int = 30):
       - track_data: dict del match o None si no se identifica.
       - processed_ok: True si AudD PROCESO el audio (status='success', haya match
         o no). False si AudD no pudo generar huella (audio invalido/silencioso) o
-        hubo error HTTP / no se envio.
+        no se envio.
+    Lanza `AuddNoContesta` si AudD no lo ha mirado (caido, sin saldo): otro
+    preprocesado del mismo audio no lo arregla.
     La distincion importa para el fan-out de estrategias: si AudD proceso el
     audio pero no hubo match, el track NO esta en su base — reintentar con otro
     preprocesado del MISMO contenido no va a crear un match (se ahorran llamadas).
@@ -4110,31 +4163,14 @@ def _send_to_audd(audio_path: str, api_token: str, timeout: int = 30):
             except OSError:
                 pass
 
-    if audd_response.status_code != 200:
-        logger.error(f"  [AudD] HTTP error: {audd_response.status_code}")
-        return None, False
-
-    result = audd_response.json()
-
-    if result.get('status') != 'success':
-        error_msg = result.get('error', {}).get('error_message', 'Unknown error')
-        # AudD devuelve mensajes largos (~500 chars con links y FAQ).
-        # Truncamos para no inundar logs. Bajamos a warning porque el
-        # caso comun es "audio invalido / silencioso / muy corto" que no
-        # es un bug nuestro y tenemos fallback con preprocesamiento.
-        short_msg = error_msg.split('.')[0][:140] if error_msg else 'unknown'
-        logger.warning(f"  [AudD] API rechazo audio: {short_msg}")
-        return None, False  # no pudo fingerprintear -> reintentar SI vale la pena
-
-    track_data = result.get('result')
+    track_data, processed_ok = lo_que_dijo_audd(audd_response)
     if track_data:
         logger.info(f"  [AudD] ✓ Identificado: {track_data.get('artist')} - {track_data.get('title')}")
-    else:
+    elif processed_ok:
         # status=success pero sin match: AudD fingerprinteo bien y no conoce el
         # track. processed_ok=True -> el caller NO reintenta (seria en balde).
         logger.info("  [AudD] audio procesado pero sin match (track no en AudD)")
-
-    return track_data, True
+    return track_data, processed_ok
 
 
 # Quien llama a /recognize (ver el ALTER de `origen` en database.py). El mismo
@@ -4568,8 +4604,8 @@ def _url_de_shazam(v: Optional[str]) -> Optional[str]:
 
 
 @app.post("/recognize/shazam")
-async def recognize_shazam(acierto: AciertoDeShazam, request: Request,
-                           background_tasks: BackgroundTasks):
+def recognize_shazam(acierto: AciertoDeShazam, request: Request,
+                     background_tasks: BackgroundTasks):
     """Un acierto de ShazamKit (2026-09-30, `ESCUCHAR_MOTOR=shazam`).
 
     Shazam reconoce EN EL MOVIL y en streaming, asi que aqui no llega audio:
@@ -4613,8 +4649,7 @@ async def recognize_shazam(acierto: AciertoDeShazam, request: Request,
 
     t0 = time.perf_counter()
     try:
-        backend_analysis = await run_in_threadpool(
-            _ficha_para_recognize, artist, title, isrc)
+        backend_analysis = _ficha_para_recognize(artist, title, isrc)
     except Exception as e:  # noqa: BLE001 - sin ficha, el acierto vale igual
         logger.warning(f"[Recognize/Shazam] buscar la ficha fallo: {e}")
         backend_analysis = None
@@ -4689,7 +4724,7 @@ async def shazam_developer_token():
 
 
 @app.post("/recognize")
-async def recognize_audio(
+def recognize_audio(
     request: Request,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
@@ -4732,18 +4767,19 @@ async def recognize_audio(
     (`ESCUCHAR_AUDD_TRAS_S`), solo para la variante (`+audd15s`). Y
     `shazam_tempo` (desde el 2026-10-01), si la pulsacion prueba Shazam a
     otras velocidades (`ESCUCHAR_SHAZAM_TEMPO`): `+tempo`.
+
+    Entera en un hilo (`def`, desde el 2026-12-27): espera a ffmpeg y a AudD y
+    toca la base entre medias, y nada de eso puede parar al resto de Render.
     """
     t_inicio = time.perf_counter()
     # Rate limiting — endpoint caro (preprocesado + AudD retries).
     check_rate_limit(get_client_ip(request))
 
-    try:
-        from api_config import AUDD_API_TOKEN
-    except ImportError:
-        AUDD_API_TOKEN = None
-
     if not hay_audd(AUDD_API_TOKEN):
-        raise HTTPException(500, "AudD API token no configurado en api_config.py")
+        raise HTTPException(500, "AudD no está configurado")
+    if IS_LOCAL_ENGINE and not AUDD_API_TOKEN and cupo_de_render_lleno():
+        return {"status": "cap_reached", "origen": origen, "is_pro": is_pro,
+                "message": "Cupo de identificaciones de hoy lleno."}
 
     origen = _origen_de_recognize(origen, device_id)
     sesion = _sesion_de_recognize(sesion_id)
@@ -4762,7 +4798,7 @@ async def recognize_audio(
     cupo = _cupo_de_escuchar_agotado(device_id, is_pro, sesion, origen)
     if cupo:
         return cupo
-    cupo = await run_in_threadpool(_cupo_de_portadas_agotado, device_id, origen)
+    cupo = _cupo_de_portadas_agotado(device_id, origen)
     if cupo:
         return cupo
 
@@ -4772,15 +4808,9 @@ async def recognize_audio(
     # Cada llamada a AudD de Escuchar se REGISTRA (source='recognize') para la
     # contabilidad real del gasto y para el cap por device. Antes /recognize no
     # se logueaba → el panel infravaloraba el gasto de la feature estrella.
-    async def _audd_and_log(path):
-        # AudD con timeout=30 es I/O de red SINCRONA. Llamarla directa desde este
-        # handler async BLOQUEA el event loop del unico worker: una sesion de
-        # Escuchar encadena hasta 3 intentos, o sea hasta 90 s con la API entera
-        # congelada (mismo patron que ya se corrigio para librosa en /analyze).
+    def _audd_and_log(path):
         t0 = time.perf_counter()
-        td, processed_ok = await run_in_threadpool(
-            _send_to_audd, path, AUDD_API_TOKEN, 30
-        )
+        td, processed_ok = _send_to_audd(path, AUDD_API_TOKEN, 30)
         tiempos['audd'] += time.perf_counter() - t0
         try:
             db.log_audd_call(
@@ -4820,7 +4850,7 @@ async def recognize_audio(
         with tempfile.NamedTemporaryFile(delete=False, suffix='.m4a') as tmp:
             tmp_path = tmp.name
             while True:
-                chunk = await file.read(1024 * 1024)
+                chunk = file.file.read(1024 * 1024)
                 if not chunk:
                     break
                 total_bytes += len(chunk)
@@ -4861,29 +4891,26 @@ async def recognize_audio(
             processed_ok = False
 
             if strategy == "directo":
-                track_data, processed_ok = await _audd_and_log(tmp_path)
+                track_data, processed_ok = _audd_and_log(tmp_path)
             else:
                 processed_path = tmp_path.replace(
                     '.m4a', f'_processed_{strategy}.wav')
                 processed_paths.append(processed_path)
-                # ffmpeg: subproceso bloqueante, fuera del loop igual que AudD.
                 t0 = time.perf_counter()
-                preprocesado = await run_in_threadpool(
-                    _preprocess_audio_for_recognition, tmp_path, processed_path,
-                    strategy
-                )
+                preprocesado = _preprocess_audio_for_recognition(
+                    tmp_path, processed_path, strategy)
                 tiempos['ffmpeg'] += time.perf_counter() - t0
                 if preprocesado:
                     processed_size = os.path.getsize(processed_path)
                     logger.info(f"  Procesado: {processed_size} bytes")
-                    track_data, processed_ok = await _audd_and_log(processed_path)
+                    track_data, processed_ok = _audd_and_log(processed_path)
                 else:
                     logger.info(f"  Intento {i+1} ({strategy}): preprocesamiento falló")
                     # Si normalize falla, intentar enviar el original
                     # directamente (con el envio directo ya se mando).
                     if strategy == "normalize" and envio != 'directo':
                         logger.info(f"  Intentando enviar archivo original sin procesar...")
-                        track_data, processed_ok = await _audd_and_log(tmp_path)
+                        track_data, processed_ok = _audd_and_log(tmp_path)
 
             audio_processed = audio_processed or processed_ok
             if track_data:
@@ -4959,8 +4986,8 @@ async def recognize_audio(
             }
 
         # ── Extraer datos del resultado ──
-        artist = track_data.get('artist', 'Unknown Artist')
-        title = track_data.get('title', 'Unknown Title')
+        artist = track_data.get('artist') or 'Unknown Artist'
+        title = track_data.get('title') or 'Unknown Title'
         album = track_data.get('album')
         release_date = track_data.get('release_date')
         label = track_data.get('label')
@@ -4974,12 +5001,10 @@ async def recognize_audio(
 
         # ── La ficha de la memoria colectiva ──
         # Misma busqueda que /search-analyzed (ISRC primero, luego artista y
-        # titulo) y mejorada con lo mejor del cluster. Toca SQLite (LIKE sobre
-        # toda la tabla en el peor caso): fuera del event loop.
+        # titulo) y mejorada con lo mejor del cluster.
         t0 = time.perf_counter()
         try:
-            backend_analysis = await run_in_threadpool(
-                _ficha_para_recognize, artist, title, isrc)
+            backend_analysis = _ficha_para_recognize(artist, title, isrc)
         except Exception as e:  # noqa: BLE001 - sin ficha, el acierto vale igual
             logger.warning(f"[Recognize] buscar la ficha fallo: {e}")
             backend_analysis = None
@@ -5017,7 +5042,7 @@ async def recognize_audio(
         }
 
         # Guardar reconocimiento en BD colectiva para enriquecer futuras consultas
-        if not backend_analysis and artist and title:
+        if not backend_analysis:
             if origen == 'escuchar':
                 # Escuchar: el DJ esta mirando la pantalla. La portada que
                 # enseña es la que AudD ya trae (la del audio exacto), y la
@@ -5029,11 +5054,10 @@ async def recognize_audio(
                     _guardar_deteccion, artist, title, album, label, isrc, True)
             else:
                 # Escritorio (portada / editar): su contrato es la portada
-                # verificada de Render en `artwork_url`, asi que se espera —
-                # pero en un hilo, nunca congelando el worker.
+                # verificada de Render en `artwork_url`, asi que se espera.
                 t0 = time.perf_counter()
-                artwork_url = await run_in_threadpool(
-                    _guardar_deteccion, artist, title, album, label, isrc, True)
+                artwork_url = _guardar_deteccion(
+                    artist, title, album, label, isrc, True)
                 tiempos['portada'] = time.perf_counter() - t0
                 if artwork_url:
                     response["artwork_url"] = artwork_url
@@ -5059,10 +5083,20 @@ async def recognize_audio(
         # reempaquetado, dando un error del servidor por lo que en realidad era
         # una petición inválida — y ensuciando la telemetría de errores.
         raise
-    except requests.Timeout:
-        logger.info("[Recognize] AudD timeout")
-        raise HTTPException(504, "Timeout conectando con AudD")
-    except Exception as e:
+    except (AuddNoContesta, requests.RequestException) as e:
+        # Ni «no lo conoce» ni «audio malo»: la pulsación no cuenta en el cupo
+        # y el móvil guarda la captura para probar luego. Al panel de errores,
+        # que si se acaba el saldo de la cuenta no se entera nadie más.
+        _tiempos_al_log('sin_respuesta')
+        if IS_LOCAL_ENGINE and cupo_de_render_lleno():
+            return {"status": "cap_reached", "origen": origen, "is_pro": is_pro,
+                    "message": "Cupo de identificaciones de hoy lleno."}
+        _apuntar_error(
+            _Subida(nombre=None, aparato=device_id, plataforma=None,
+                    force_audd=False),
+            None, e, None, '/recognize')
+        raise HTTPException(503, "El servicio de identificación no contesta")
+    except Exception:
         import traceback
         logger.error(f"[Recognize] Error: {traceback.format_exc()}")
         raise HTTPException(500, "Error interno procesando el audio")
@@ -5126,6 +5160,14 @@ def _isrc_del_motor_local(data: dict) -> Optional[str]:
     return None
 
 
+def _numero(v, minimo: float, maximo: float, si_no=0):
+    """[v] como número entre los dos topes, o [si_no]. Ni texto, ni `nan`, ni
+    infinito: uno en la base no deja volver a responder ese tema en JSON."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return si_no
+    return v if minimo <= v <= maximo else si_no
+
+
 @app.post("/cache-analysis")
 async def cache_analysis(request: Request, signed: bool = Depends(verify_write_auth)):
     """
@@ -5140,10 +5182,27 @@ async def cache_analysis(request: Request, signed: bool = Depends(verify_write_a
         data = await request.json()
     except Exception:
         raise HTTPException(400, "JSON inválido")
-
+    if not isinstance(data, dict):
+        raise HTTPException(400, "JSON inválido")
     fingerprint = data.get('fingerprint')
-    if not fingerprint:
+    if not isinstance(fingerprint, str) or not 0 < len(fingerprint) <= 128:
         raise HTTPException(400, "fingerprint requerido")
+    return await run_in_threadpool(
+        _guardar_lo_del_motor_local, data, fingerprint, signed)
+
+
+def _guardar_lo_del_motor_local(data: dict, fingerprint: str,
+                                signed: bool) -> dict:
+    """El trabajo de /cache-analysis, en un hilo."""
+    for campo in ('filename', 'artist', 'title', 'album', 'label', 'genre',
+                  'track_type', 'key', 'camelot', 'bpm_source', 'key_source',
+                  'genre_source', 'engine_source', 'analysis_version',
+                  'chromaprint'):
+        if data.get(campo) is not None and not isinstance(data[campo], str):
+            data.pop(campo)
+    data['bpm'] = _numero(data.get('bpm'), 0, 400)
+    data['duration'] = _numero(data.get('duration'), 0, 86400)
+    data['energy_dj'] = _numero(data.get('energy_dj'), 1, 10, 5)
 
     # Lo que analiza un motor local cuenta en la popularidad (hasta el
     # 2026-09-26 no contaba: solo sumaba el análisis hecho AQUÍ). Antes del
@@ -5258,6 +5317,14 @@ async def cache_analysis(request: Request, signed: bool = Depends(verify_write_a
         except Exception as _e:  # noqa: BLE001 - best-effort
             logger.warning(f"[Acoustic] cache resolve fallo: {_e}")
 
+    # Lo que la fila tenía y este motor no manda (uno viejo no manda la huella
+    # acústica) no se pierde al sustituirla: sin `acoustic_id` el tema se queda
+    # fuera de su grupo, y con él los cues y las notas que comparte.
+    for campo in ('chromaprint', 'acoustic_id', 'isrc'):
+        if existing and existing.get(campo) and not track_data.get(campo) \
+                and not (campo == 'acoustic_id' and _cp):
+            track_data[campo] = existing[campo]
+
     db.save_track(track_data)
     logger.info(f"[Cache] Análisis local cacheado: {data.get('artist', '?')} - {data.get('title', '?')} ({fingerprint[:12]})")
 
@@ -5357,7 +5424,7 @@ def _limpiar_lo_importado(items):
 
 
 @app.post("/community/imported")
-async def lo_importado_endpoint(req: LoImportadoRequest, request: Request):
+def lo_importado_endpoint(req: LoImportadoRequest, request: Request):
     """Lo que el Rekordbox, Traktor o VirtualDJ de este aparato dice de sus
     temas, para que llegue a todos los que tienen ese sonido.
 
@@ -5374,7 +5441,7 @@ async def lo_importado_endpoint(req: LoImportadoRequest, request: Request):
     if len(req.items) > _MAX_LO_IMPORTADO:
         raise HTTPException(400, f"Máximo {_MAX_LO_IMPORTADO} temas por petición")
     validos = _limpiar_lo_importado(req.items)
-    votos = await run_in_threadpool(db.guardar_lo_importado, device, validos)
+    votos = db.guardar_lo_importado(device, validos)
     return {"status": "ok", "votos": votos,
             "descartados": len(req.items) - len(validos)}
 
@@ -5428,7 +5495,7 @@ def _limpiar_identidades(items):
 
 
 @app.post("/identidad/verificada")
-async def guardar_identidad_verificada(req: IdentidadesRequest, request: Request):
+def guardar_identidad_verificada(req: IdentidadesRequest, request: Request):
     """Quién es cada fichero según la pasada de Shazam de un aparato. Con una
     verificación basta, pero tiene que venir de un aparato REGISTRADO: sin
     `X-Device-Token` válido, 401 (la misma credencial que lo importado)."""
@@ -5438,7 +5505,7 @@ async def guardar_identidad_verificada(req: IdentidadesRequest, request: Request
     if len(req.items) > _MAX_IDENTIDADES:
         raise HTTPException(400, f"Máximo {_MAX_IDENTIDADES} temas por petición")
     validos = _limpiar_identidades(req.items)
-    hecho = await run_in_threadpool(db.guardar_identidades, device, validos)
+    hecho = db.guardar_identidades(device, validos)
     logger.info(f"[Identidad] {hecho['guardadas']} guardadas "
                 f"({hecho['isrc_completados']} ISRC nuevos en tracks), "
                 f"{len(req.items) - len(validos)} descartadas")
@@ -5447,8 +5514,8 @@ async def guardar_identidad_verificada(req: IdentidadesRequest, request: Request
 
 
 @app.post("/identidad/verificada/retirar")
-async def retirar_identidad_verificada(req: ConsultaIdentidadRequest,
-                                       request: Request):
+def retirar_identidad_verificada(req: ConsultaIdentidadRequest,
+                                 request: Request):
     """Quita lo que ESTE aparato verificó de esas huellas (el DJ lo descartó
     al revisarlo, o su pasada dejó de darlo por seguro). Lo de otros aparatos
     se queda. Mismo token que mandarlo."""
@@ -5459,14 +5526,14 @@ async def retirar_identidad_verificada(req: ConsultaIdentidadRequest,
         raise HTTPException(400, f"Máximo {_MAX_IDENTIDADES} huellas por petición")
     huellas = [re.sub(r'[^a-fA-F0-9]', '', h or '').lower() for h in req.huellas]
     huellas = [h for h in huellas if len(h) == 32]
-    hecho = await run_in_threadpool(db.retirar_identidades, device, huellas)
+    hecho = db.retirar_identidades(device, huellas)
     logger.info(f"[Identidad] {hecho['retiradas']} retiradas "
                 f"({hecho['isrc_quitados']} ISRC quitados de tracks)")
     return {"status": "ok", **hecho}
 
 
 @app.post("/identidad/verificada/consulta")
-async def consultar_identidad_verificada(req: ConsultaIdentidadRequest):
+def consultar_identidad_verificada(req: ConsultaIdentidadRequest):
     """La identidad verificada de un lote de huellas: la de ese fichero o la
     de otra copia del mismo sonido (`exacta` dice cuál). Las que no tienen
     ninguna no salen. Sin token: es lo mismo que da una ficha por huella."""
@@ -5474,8 +5541,7 @@ async def consultar_identidad_verificada(req: ConsultaIdentidadRequest):
         raise HTTPException(400, f"Máximo {_MAX_IDENTIDADES} huellas por petición")
     huellas = [re.sub(r'[^a-fA-F0-9]', '', h or '').lower() for h in req.huellas]
     huellas = [h for h in huellas if len(h) == 32]
-    identidades = await run_in_threadpool(db.identidades_verificadas, huellas)
-    return {"identidades": identidades}
+    return {"identidades": db.identidades_verificadas(huellas)}
 
 
 @app.get("/community/de-este-aparato")
@@ -5648,10 +5714,10 @@ def _cupo_del_motor_local(device: str, ip: str) -> Optional[str]:
 
 
 @app.post("/audd/motor-local/identificar")
-async def audd_para_el_motor_local(request: Request,
-                                   file: UploadFile = File(...),
-                                   via: str = Form('analyze'),
-                                   servicios: str = Form('', alias='return')):
+def audd_para_el_motor_local(request: Request,
+                             file: UploadFile = File(...),
+                             via: str = Form('analyze'),
+                             servicios: str = Form('', alias='return')):
     if IS_LOCAL_ENGINE:
         raise HTTPException(404, "Solo en Render")
     device = dispositivo_del_token(request.headers.get("X-Device-Token", ""))
@@ -5662,7 +5728,7 @@ async def audd_para_el_motor_local(request: Request,
     if via not in VIAS_POR_RENDER:
         raise HTTPException(400, "Vía desconocida")
     ip = get_client_ip(request)
-    lleno = await run_in_threadpool(_cupo_del_motor_local, device, ip)
+    lleno = _cupo_del_motor_local(device, ip)
     if lleno:
         logger.info(f"[AudD←motor] cupo de {lleno} lleno ({device[:8]}…)")
         return JSONResponse(status_code=429,
@@ -5678,7 +5744,7 @@ async def audd_para_el_motor_local(request: Request,
         with tempfile.NamedTemporaryFile(delete=False, suffix=sufijo) as tmp:
             tmp_path = tmp.name
             while True:
-                bloque = await file.read(1024 * 1024)
+                bloque = file.file.read(1024 * 1024)
                 if not bloque:
                     break
                 total += len(bloque)
@@ -5688,9 +5754,8 @@ async def audd_para_el_motor_local(request: Request,
         if total < 1024:
             raise HTTPException(400, "Trozo vacío")
 
-        r = await run_in_threadpool(
-            post_a_audd, tmp_path,
-            {'api_token': AUDD_API_TOKEN, 'return': pedidos}, 30, via)
+        r = post_a_audd(
+            tmp_path, {'api_token': AUDD_API_TOKEN, 'return': pedidos}, 30, via)
         if r.status_code != 200:
             raise HTTPException(502, f"AudD: HTTP {r.status_code}")
         try:
@@ -5698,7 +5763,7 @@ async def audd_para_el_motor_local(request: Request,
         except ValueError:
             raise HTTPException(502, "AudD: respuesta no es JSON")
         acierto = cuerpo.get('status') == 'success' and bool(cuerpo.get('result'))
-        await run_in_threadpool(db.apuntar_audd_por_render, device, ip, via, acierto)
+        db.apuntar_audd_por_render(device, ip, via, acierto)
         return JSONResponse(content=cuerpo)
     except requests.RequestException as e:
         raise HTTPException(502, f"AudD: {type(e).__name__}")
@@ -6019,6 +6084,13 @@ def _estado_fpcalc_health() -> dict:
 
 @app.get("/health")
 async def health():
+    # En un hilo PROPIO, no en los que comparten todas las rutas: con esos
+    # ocupados Render daría el servicio por muerto y lo reiniciaría.
+    return await anyio.to_thread.run_sync(
+        _salud, limiter=anyio.CapacityLimiter(1))
+
+
+def _salud() -> dict:
     # Database check
     db_status = "ok"
     try:
@@ -6045,9 +6117,10 @@ async def health():
     else:
         ffmpeg_status = "not_found"
 
-    # Disk space
+    # Disk space: el del disco de las bases de datos (`/data`), que es el que
+    # se llena. Hasta el 2026-12-27 miraba `/`, el del contenedor.
     try:
-        disk_usage = shutil.disk_usage("/")
+        disk_usage = shutil.disk_usage(os.path.dirname(DATABASE_PATH) or '.')
         disk_space_mb = round(disk_usage.free / (1024 * 1024), 1)
     except OSError:
         disk_space_mb = -1

@@ -350,7 +350,7 @@ async def _rechazar_aparato_borrado(request: Request):
     except ClientDisconnect:
         return
     device_id = _device_id_from_request(request, body)
-    if device_id and _aparato_borrado(device_id):
+    if device_id and await run_in_threadpool(_aparato_borrado, device_id):
         raise HTTPException(status_code=410, detail="Device data deleted")
 
 

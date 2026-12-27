@@ -355,7 +355,7 @@ def buscar_analizado(artist: str, title: str,
 
 
 @search_router.get("/search-analyzed")
-async def search_analyzed_track(
+def search_analyzed_track(
     artist: str = Query(..., description="Nombre del artista"),
     title: str = Query(..., description="Titulo del track"),
     isrc: Optional[str] = Query(None, description="ISRC (identidad exacta, opcional)")
@@ -378,12 +378,13 @@ async def search_analyzed_track(
             return {"found": True, "in_collective": True, "track": ficha}
         return {"found": False, "in_collective": False, "track": None}
     except Exception as e:
+        # El texto de la excepción (rutas, SQL) al log, no a quien pregunta.
         logger.error(f"Error en search-analyzed: {e}")
         return {
             "found": False,
             "in_collective": False,
             "track": None,
-            "error": str(e)
+            "error": "Error interno"
         }
 
 # ── POST /search-analyzed/batch — las fichas de un set de una vez ─────────

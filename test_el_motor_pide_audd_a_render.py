@@ -302,11 +302,10 @@ class TestElCupoLlenoNoEsNoLoConoce:
     def test_y_limpiar_metadata_lo_dice_como_cupo(self, monkeypatch, nombre):
         """También con un nombre limpio: con el cupo lleno AudD no miró el
         tema, y el cliente lo daría por «ya estaba bien» para siempre."""
-        import audd_helper
         import main
         monkeypatch.setattr(main, "IS_LOCAL_ENGINE", True)
         monkeypatch.setattr(main, "AUDD_API_TOKEN", "")
-        monkeypatch.setattr(audd_helper, "cupo_de_render_lleno", lambda: True)
+        monkeypatch.setattr(main, "cupo_de_render_lleno", lambda: True)
         r = main.AnalysisResult(bpm=128.0, duration=200.0, artist=nombre[0],
                                 title=nombre[1])
         main._por_que_no_corrio_audd(

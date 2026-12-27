@@ -771,181 +771,12 @@ def _list_users(request: Request):
         conn.close()
 
 
-# ── GET /admin/users/{device_id}/tracks ─────────────────────
-
-@admin_panel_router.get("/users/{device_id}/tracks")
-async def user_tracks(device_id: str, request: Request):
-    await _verify_admin_secret(request)
-    conn = _get_sync_conn()
-    try:
-        # Get analysis data — could be uploaded by this device or by any device
-        # We search all analysis items and look for tracks belonging to this device
-        row = conn.execute(
-            "SELECT payload FROM sync_items WHERE +data_type = 'analysis' AND last_device_id = ? AND deleted = 0",
-            (device_id,),
-        ).fetchone()
-
-        if not row:
-            return {"tracks": [], "total": 0}
-
-        tracks_map = _parse_analysis_payload(row["payload"])
-        result = []
-        base_url = os.environ.get("BASE_URL", "").rstrip("/")
-
-        for track_id, t in tracks_map.items():
-            if not isinstance(t, dict):
-                continue
-            fingerprint = t.get("fingerprint", "")
-            has_preview = _preview_exists(fingerprint)
-
-            # Build artwork URL
-            artwork_url = t.get("artworkUrl", "")
-            if not artwork_url and fingerprint and base_url:
-                artwork_url = f"{base_url}/artwork/{fingerprint}"
-
-            # Extract nested fields
-            track_info = t.get("track", t)
-            tempo_info = t.get("tempo", t)
-            key_info = t.get("key", t)
-            energy_info = t.get("energy", t)
-
-            result.append({
-                "track_id": track_id,
-                "file_name": track_info.get("fileName", t.get("fileName", "")),
-                "artist": track_info.get("artist", t.get("artist", "")),
-                "title": track_info.get("title", t.get("title", "")),
-                "bpm": tempo_info.get("bpm", t.get("bpm")),
-                "key": key_info.get("key", t.get("key", "")),
-                "camelot": key_info.get("camelot", t.get("camelot", "")),
-                "genre": t.get("genre", ""),
-                "energy": energy_info.get("energy_dj", t.get("energy_dj", t.get("energy"))),
-                "track_type": t.get("trackType", t.get("track_type", "")),
-                "analyzed_at": t.get("analyzedAt", t.get("analyzed_at", "")),
-                "has_preview": has_preview,
-                "artwork_url": artwork_url,
-            })
-
-        return {"tracks": result, "total": len(result)}
-    finally:
-        conn.close()
-
-
-# ── GET /admin/users/{device_id}/previews ───────────────────
-
-@admin_panel_router.get("/users/{device_id}/previews")
-async def user_previews(device_id: str, request: Request):
-    await _verify_admin_secret(request)
-    conn = _get_sync_conn()
-    try:
-        row = conn.execute(
-            "SELECT payload FROM sync_items WHERE +data_type = 'analysis' AND last_device_id = ? AND deleted = 0",
-            (device_id,),
-        ).fetchone()
-
-        if not row:
-            return {"previews": [], "total": 0}
-
-        tracks_map = _parse_analysis_payload(row["payload"])
-        base_url = os.environ.get("BASE_URL", "").rstrip("/")
-        result = []
-
-        for track_id, t in tracks_map.items():
-            if not isinstance(t, dict):
-                continue
-            fingerprint = t.get("fingerprint", "")
-            if not _preview_exists(fingerprint):
-                continue
-
-            track_info = t.get("track", t)
-            preview_url = f"{base_url}/preview/{fingerprint}" if base_url else ""
-
-            result.append({
-                "track_id": track_id,
-                "file_name": track_info.get("fileName", t.get("fileName", "")),
-                "artist": track_info.get("artist", t.get("artist", "")),
-                "title": track_info.get("title", t.get("title", "")),
-                "preview_url": preview_url,
-            })
-
-        return {"previews": result, "total": len(result)}
-    finally:
-        conn.close()
-
-
-# ── GET /admin/users/{device_id}/sessions ───────────────────
-
-@admin_panel_router.get("/users/{device_id}/sessions")
-async def user_sessions(device_id: str, request: Request):
-    await _verify_admin_secret(request)
-    conn = _get_sync_conn()
-    try:
-        row = conn.execute(
-            "SELECT payload FROM sync_items WHERE +data_type = 'session' AND last_device_id = ?",
-            (device_id,),
-        ).fetchone()
-
-        if not row:
-            return {"sessions": [], "total": 0}
-
-        sessions = _parse_session_payload(row["payload"])
-        return {"sessions": sessions, "total": len(sessions)}
-    finally:
-        conn.close()
-
-
-# ── GET /admin/stats ────────────────────────────────────────
-
-# ── GET /admin/all-tracks: BORRADO el 2026-10-24 ────────────
-# Leía `sync.db` (las bibliotecas PERSONALES) y devolvía el nombre del fichero
-# y el aparato de cada tema —lo contrario de lo que promete la cabecera de
-# este módulo— y no lo usaba ningún cliente. El catálogo de todo lo analizado
-# es `GET /admin/catalogo`, que sale de la memoria colectiva (`tracks` de
-# `analysis.db`, por huella y sin dueño).
-
-
-# ── GET /admin/all-previews ────────────────────────────────
-
-@admin_panel_router.get("/all-previews")
-async def all_previews(request: Request):
-    """Return all available previews from all users (for admin user)."""
-    await _verify_admin_secret(request)
-    conn = _get_sync_conn()
-    try:
-        # Cursor sin fetchall(): ver la nota en _compute_telemetry_from_sync.
-        analysis_rows = conn.execute(
-            "SELECT last_device_id, payload FROM sync_items WHERE data_type = 'analysis' AND deleted = 0"
-        )
-
-        base_url = os.environ.get("BASE_URL", "").rstrip("/")
-        result = []
-        seen_fingerprints = set()
-
-        for arow in analysis_rows:
-            tracks = _parse_analysis_payload(arow["payload"])
-
-            for track_id, t in tracks.items():
-                if not isinstance(t, dict):
-                    continue
-                fingerprint = t.get("fingerprint", "")
-                if not fingerprint or fingerprint in seen_fingerprints:
-                    continue
-                seen_fingerprints.add(fingerprint)
-
-                if not _preview_exists(fingerprint):
-                    continue
-
-                track_info = t.get("track", t)
-                result.append({
-                    "track_id": track_id,
-                    "fingerprint": fingerprint,
-                    "artist": track_info.get("artist", t.get("artist", "")),
-                    "title": track_info.get("title", t.get("title", "")),
-                    "preview_url": f"{base_url}/preview/{fingerprint}" if base_url else "",
-                })
-
-        return {"previews": result, "total": len(result)}
-    finally:
-        conn.close()
+# ── BORRADAS: las que daban la biblioteca de una persona ────
+# `all-tracks` (2026-10-24), `users/{id}/tracks`, `/previews`, `/sessions` y
+# `all-previews` (2026-12-27): leían `sync.db` y devolvían temas con su fichero
+# y su aparato —lo contrario de lo que promete la cabecera de este módulo— y no
+# las usaba ningún cliente. El catálogo de todo lo analizado es
+# `GET /admin/catalogo`, y el de un aparato, `/admin/catalogo/usuario/{id}`.
 
 
 # ── GET /admin/stats ────────────────────────────────────────
@@ -1311,9 +1142,9 @@ async def errors_grouped_csv(
     """
     await _verify_admin_secret(request)
     resolved_bool = None if resolved is None else bool(resolved)
-    groups = _get_db().get_errors_grouped(
+    groups = await _en_un_hilo(lambda: _get_db().get_errors_grouped(
         resolved=resolved_bool, since=_norm_since(since), until=_norm_until(until),
-    )
+    ))
     cols = [
         'error_class', 'origin', 'platform', 'app_version', 'human_message',
         'count', 'devices_affected', 'unresolved_count', 'first_seen',
@@ -1338,7 +1169,8 @@ async def prune_errors(request: Request, days: int = 180, only_resolved: int = 1
     para que la tabla no crezca sin limite. Manual a proposito: el backend NO
     auto-borra telemetria por su cuenta."""
     await _verify_admin_secret(request)
-    n = _get_db().prune_old_errors(days=days, only_resolved=bool(only_resolved))
+    n = await _en_un_hilo(lambda: _get_db().prune_old_errors(
+        days=days, only_resolved=bool(only_resolved)))
     return {"deleted": n, "days": days, "only_resolved": bool(only_resolved)}
 
 
@@ -1356,7 +1188,8 @@ async def backfill_engine_source(
         ".../admin/engine-source/backfill?dry_run=0"   # aplicar
     """
     await _verify_admin_secret(request)
-    return _get_db().backfill_engine_source(value=value, dry_run=bool(dry_run))
+    return await _pesado(lambda: _get_db().backfill_engine_source(
+        value=value, dry_run=bool(dry_run)))
 
 
 # Orden importante: /errors/group/resolve va ANTES que /errors/{error_id}/resolve.
@@ -1383,7 +1216,8 @@ async def resolve_error_group_endpoint(request: Request):
         raise HTTPException(400, "error_class requerido")
     # msg_short puede ser vacio (errores sin mensaje como ClientDisconnect).
     # En ese caso resolve_error_group resuelve por error_class sin filtro de msg.
-    n = _get_db().resolve_error_group(error_class, msg_short)
+    n = await _en_un_hilo(
+        lambda: _get_db().resolve_error_group(error_class, msg_short))
     return {"resolved": n}
 
 
@@ -1424,7 +1258,8 @@ async def borrar_nota(note_id: int, request: Request):
 @admin_panel_router.post("/errors/{error_id}/resolve")
 async def resolve_error(error_id: int, request: Request):
     await _verify_admin_secret(request)
-    new_state = _get_db().toggle_error_resolved(error_id)
+    new_state = await _en_un_hilo(
+        lambda: _get_db().toggle_error_resolved(error_id))
     return {"id": error_id, "resolved": new_state}
 
 
@@ -3716,7 +3551,10 @@ async def disk_usage(request: Request):
     - Espacio libre restante del disco persistente.
     """
     await _verify_admin_secret(request)
+    return await _en_un_hilo(_uso_del_disco)
 
+
+def _uso_del_disco() -> dict:
     # Paths principales. Usar los mismos que la app: importados de config.
     analysis_db_path = os.environ.get(
         'DATABASE_PATH',
