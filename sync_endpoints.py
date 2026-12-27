@@ -33,13 +33,46 @@ from datetime import datetime, timezone, timedelta
 # o mal —esta app se usa a rafagas, ~6 sesiones al mes— sino el corte que separa
 # dos causas que piden mirar aparatos distintos. Ver el comentario del verdict.
 _DIAS_EMISOR_CALLADO = 3
-import gzip, json, hashlib, sqlite3, os, threading, time
+import functools, gzip, json, hashlib, sqlite3, os, threading, time
 import fusion
 from validation import is_desktop_platform, is_mobile_platform, mismo_secreto
 
 from config import SYNC_AUTH_SECRET, ADMIN_TOKEN
 
 logger = logging.getLogger(__name__)
+
+
+# ── CADA RUTA, EN SU HILO ───────────────────────────────────
+
+def en_su_hilo(fn):
+    """Para una ruta (`def`) que escribe con `_get_conn()`: si acaba a medias
+    —una excepción entre el INSERT y el commit—, se deshace. La conexión es
+    del hilo y sigue viva: una transacción abierta tendría cerrada la base a
+    los demás hasta que alguien volviera a caer en ESE hilo."""
+    @functools.wraps(fn)
+    def dentro(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            conn = _get_conn()
+            if conn.in_transaction:
+                conn.rollback()
+    return dentro
+
+
+_cerrojo_de_cuentas = threading.Lock()
+
+
+def de_una_en_una(fn):
+    """Las rutas que miran una cuenta y luego la cambian (registrar, vincular,
+    desvincular) van en fila: dos registros a la vez del mismo aparato
+    acababan uno en un 500 y con dos cuentas. Antes las ponía en fila el
+    bucle, por no hacer nada más mientras."""
+    @functools.wraps(fn)
+    def dentro(*args, **kwargs):
+        with _cerrojo_de_cuentas:
+            return fn(*args, **kwargs)
+    return dentro
 
 
 # ── LIMITES ─────────────────────────────────────────────────
@@ -149,6 +182,14 @@ async def _verify_sync_auth(request: Request):
     # camino seguro hasta poder cerrarlo.
     token = request.headers.get("X-Device-Token", "")
     device_id = _device_id_from_request(request, body)
+    # Lee y escribe sync.db en cada petición del sync: en un hilo.
+    await run_in_threadpool(_comprobar_el_aparato, device_id, token,
+                            matched_slot)
+
+
+@en_su_hilo
+def _comprobar_el_aparato(device_id: Optional[str], token: str,
+                          matched_slot: int) -> None:
     if device_id:
         conn = _get_conn()
         row = conn.execute(
@@ -323,32 +364,59 @@ sync_router = APIRouter(
 # ── SQLite persistente ───────────────────────────────────────
 
 _DB_PATH = os.environ.get("SYNC_DB_PATH", "/data/sync.db")
+
+
+class _Principal(sqlite3.Connection):
+    """La conexión que creó las tablas: sabe de qué fichero es y qué hilo la
+    abrió, que es el único que la usa."""
+    ruta = ""
+    hilo = 0
+
+
 _conn: Optional[sqlite3.Connection] = None
 _conn_lock = threading.Lock()
+_por_hilo = threading.local()
 
 
 def _get_conn() -> sqlite3.Connection:
-    """La conexión de sync.db, creada UNA vez y publicada solo cuando sus
-    tablas ya están (desde el 2026-11-12). Antes se asignaba a `_conn` antes de
-    `_init_tables`, y un hilo que la pidiera a la vez (la pasada de los
-    aparatos borrados que main.py lanza al arrancar, o las cuentas que lee
-    database.py desde el threadpool) la usaba a medias: `no such column:
-    user_id` en el primer registro."""
+    """La conexión de sync.db DE ESTE HILO.
+
+    La primera se crea UNA vez y se publica solo cuando sus tablas ya están
+    (desde el 2026-11-12). Antes se asignaba a `_conn` antes de `_init_tables`,
+    y un hilo que la pidiera a la vez la usaba a medias: `no such column:
+    user_id` en el primer registro.
+
+    Hasta el 2026-12-26 era una para todos: la compartían el bucle y los hilos
+    del threadpool que preguntan por una cuenta o un token, y un `commit` de
+    uno cerraba la transacción a medias de otro. Y como las rutas de aquí
+    corrían en el bucle, cualquiera que esperase el cerrojo de la base (hasta
+    30 s) paraba a Render entero. Hoy las rutas son `def` (FastAPI las corre en
+    un hilo) y cada hilo tiene la suya; ver `en_su_hilo`."""
     global _conn
-    if _conn is not None:
-        return _conn
-    with _conn_lock:
-        if _conn is None:
-            os.makedirs(os.path.dirname(_DB_PATH), exist_ok=True)
-            c = sqlite3.connect(_DB_PATH, check_same_thread=False, timeout=30.0)
-            # journal_mode=WAL una vez (esta conexion singleton es el init de sync.db).
-            c.execute("PRAGMA journal_mode=WAL")
-            # busy_timeout FALTABA: sin el, cualquier escritura de /sync/* fallaba al
-            # instante con "database is locked" bajo contienda (fix outage 2026-07-14).
-            c.execute("PRAGMA busy_timeout=30000")
-            _init_tables(c)
-            _conn = c
-    return _conn
+    if _conn is None:
+        with _conn_lock:
+            if _conn is None:
+                os.makedirs(os.path.dirname(_DB_PATH), exist_ok=True)
+                c = sqlite3.connect(_DB_PATH, check_same_thread=False,
+                                    timeout=30.0, factory=_Principal)
+                c.ruta, c.hilo = _DB_PATH, threading.get_ident()
+                # journal_mode=WAL una vez: se queda en el fichero.
+                c.execute("PRAGMA journal_mode=WAL")
+                # busy_timeout FALTABA: sin el, cualquier escritura de /sync/*
+                # fallaba al instante con "database is locked" bajo contienda
+                # (fix outage 2026-07-14).
+                c.execute("PRAGMA busy_timeout=30000")
+                _init_tables(c)
+                _conn = c
+    principal = _conn
+    ruta = getattr(principal, "ruta", "")
+    if not ruta or principal.hilo == threading.get_ident():
+        return principal
+    if getattr(_por_hilo, "de", None) is not principal:
+        c = sqlite3.connect(ruta, check_same_thread=False, timeout=30.0)
+        c.execute("PRAGMA busy_timeout=30000")
+        _por_hilo.conn, _por_hilo.de = c, principal
+    return _por_hilo.conn
 
 
 def _init_tables(conn: sqlite3.Connection):
@@ -926,7 +994,9 @@ class RegisterRequest(BaseModel):
 
 
 @sync_router.post("/register")
-async def sync_register(req: RegisterRequest):
+@de_una_en_una
+@en_su_hilo
+def sync_register(req: RegisterRequest):
     """
     Registra un dispositivo. Si ya existe, retorna su user_id.
     Si es nuevo, crea un usuario nuevo y lo vincula.
@@ -1220,7 +1290,9 @@ class LinkGenerateRequest(BaseModel):
 
 
 @sync_router.post("/link/generate")
-async def sync_link_generate(req: LinkGenerateRequest):
+@de_una_en_una
+@en_su_hilo
+def sync_link_generate(req: LinkGenerateRequest):
     """
     Genera un código de vinculación de 6 caracteres (válido 10 minutos).
     El dispositivo que genera el código ya debe estar registrado.
@@ -1256,7 +1328,9 @@ class LinkJoinRequest(BaseModel):
 
 
 @sync_router.post("/link/join")
-async def sync_link_join(req: LinkJoinRequest, request: Request):
+@de_una_en_una
+@en_su_hilo
+def sync_link_join(req: LinkJoinRequest, request: Request):
     """
     Vincula un dispositivo a un usuario existente usando el código de 6 caracteres.
     Si el dispositivo ya está registrado con otro usuario, se re-vincula.
@@ -1387,7 +1461,9 @@ class UnlinkRequest(BaseModel):
 
 
 @sync_router.post("/link/unlink")
-async def sync_link_unlink(req: UnlinkRequest):
+@de_una_en_una
+@en_su_hilo
+def sync_link_unlink(req: UnlinkRequest):
     """
     Desvincula un dispositivo del usuario actual.
     El dispositivo desvinculado queda como un nuevo usuario independiente.
@@ -1468,14 +1544,14 @@ class PushRequest(BaseModel):
 
 # ── PUSH ─────────────────────────────────────────────────────
 
-# Cuántos elementos por transacción. Render corre UN proceso y el bucle también
-# escribe en sync.db (`_record_sync_auth`, en cada petición): una transacción
-# larga en el hilo lo dejaría esperando el cerrojo.
+# Cuántos elementos por transacción. Cada petición del sync escribe en sync.db
+# (`_record_sync_auth`): una transacción larga dejaría esperando el cerrojo a
+# los demás aparatos.
 _PUSH_POR_TANDA = 200
 
 
 @sync_router.post("/push")
-async def sync_push(req: PushRequest):
+def sync_push(req: PushRequest):
     """Lo que un aparato sube de su biblioteca.
 
     Multi-tenant: cada item se etiqueta con el user_id del dispositivo.
@@ -1488,8 +1564,7 @@ async def sync_push(req: PushRequest):
     En un hilo desde ese mismo día: la primera subida de una biblioteca de
     5.000 temas son 20 MB de JSON que calcular y guardar.
     """
-    user_id = _require_user_id(_get_conn(), req.device_id)
-    return await run_in_threadpool(_push_de, req, user_id)
+    return _push_de(req, _require_user_id(_get_conn(), req.device_id))
 
 
 def _push_de(req: PushRequest, user_id: str) -> dict:
@@ -1972,7 +2047,7 @@ _TIPO_DEL_BLOQUE = {
 # ── PULL ─────────────────────────────────────────────────────
 
 @sync_router.get("/pull/{device_id}")
-async def sync_pull(
+def sync_pull(
     request: Request,
     device_id: str,
     since: Optional[str] = None,
@@ -2016,12 +2091,11 @@ async def sync_pull(
     type_list = (
         [t.strip() for t in types.split(",") if t.strip()] if types else None
     )
-    # Fuera del event loop (auditoría S7, 2026-11-13): Render corre UN proceso
-    # de uvicorn, y esto lee y escribe sync.db. Con el JSON y la compresión
-    # dentro: hasta el 2026-12-25 los hacía FastAPI en el bucle, y la descarga
-    # de 5.000 temas paraba a todo el mundo dos segundos.
-    cuerpo, cabeceras = await run_in_threadpool(
-        _pull_en_json, device_id, user_id, full, type_list, limit, offset,
+    # La respuesta sale ya montada y comprimida de este hilo: Render corre UN
+    # proceso de uvicorn, y hasta el 2026-12-25 el JSON lo hacía FastAPI en el
+    # bucle: la descarga de 5.000 temas paraba a todo el mundo dos segundos.
+    cuerpo, cabeceras = _pull_en_json(
+        device_id, user_id, full, type_list, limit, offset,
         confirmar, "gzip" in request.headers.get("accept-encoding", ""))
     return Response(cuerpo, media_type="application/json", headers=cabeceras)
 
@@ -2046,9 +2120,9 @@ def _pull_en_json(*args) -> tuple:
 
 
 def _conexion_para_un_hilo() -> sqlite3.Connection:
-    """Una conexión propia de sync.db para trabajar en un hilo: la del módulo
-    la usa el bucle a la vez. Si la del módulo no está en un fichero (una BD
-    en memoria), se usa esa."""
+    """Una conexión de sync.db para un trabajo largo, que se cierra al acabar
+    (y con ella lo que haya leído a memoria). Si la del módulo no está en un
+    fichero (una BD en memoria), se usa esa."""
     principal = _get_conn()
     ruta = ""
     try:
@@ -2214,12 +2288,11 @@ class Recibido(BaseModel):
 
 
 @sync_router.post("/recibido")
-async def sync_recibido(req: Recibido):
+def sync_recibido(req: Recibido):
     """Un aparato confirma lo que ha aplicado de `/sync/pull?confirmar=true`.
     Desde aquí es su versión: la base de su próxima fusión, y lo que no se le
     vuelve a mandar."""
-    user_id = _require_user_id(_get_conn(), req.device_id)
-    return await run_in_threadpool(_recibido_de, req, user_id)
+    return _recibido_de(req, _require_user_id(_get_conn(), req.device_id))
 
 
 def _lo_servido(conn: sqlite3.Connection, device_id: str,
@@ -2289,7 +2362,7 @@ def _recibido_de(req: Recibido, user_id: str) -> dict:
 # ── PENDING ──────────────────────────────────────────────────
 
 @sync_router.get("/pending/{device_id}")
-async def sync_pending(device_id: str, since: Optional[str] = None):
+def sync_pending(device_id: str, since: Optional[str] = None):
     """Desglose detallado: añadidos, eliminados, modificados por tipo.
 
     Multi-tenant: solo cuenta items del MISMO usuario.
@@ -2298,8 +2371,7 @@ async def sync_pending(device_id: str, since: Optional[str] = None):
     que se abre la app, y traía la biblioteca entera de la cuenta DOS veces
     (la del servidor y la copia de `device_seen`) para decir cuántos temas
     habían cambiado, con el único proceso de Render parado mientras."""
-    user_id = _require_user_id(_get_conn(), device_id)
-    return await run_in_threadpool(_pendiente_de, device_id, user_id)
+    return _pendiente_de(device_id, _require_user_id(_get_conn(), device_id))
 
 
 def _pendiente_de(device_id: str, user_id: str) -> dict:
@@ -2448,7 +2520,7 @@ def _compute_detail(
 # ── STATUS ───────────────────────────────────────────────────
 
 @sync_router.get("/status")
-async def sync_status(request: Request):
+def sync_status(request: Request):
     """Totales de sync.db. SOLO para el administrador (desde el 2026-11-12):
     hasta ese día bastaba la firma del sync —el secreto va dentro de la app y
     se saca del binario— y devolvía el id de cada aparato de TODOS los
@@ -2456,7 +2528,7 @@ async def sync_status(request: Request):
     biblioteca (a un aparato que aún no manda su token no se le exige). Ni la
     app ni los scripts lo llamaban. Y cuenta en SQL: antes traía a memoria
     una fila por cada item de la tabla."""
-    await _verify_admin(request)
+    _verify_admin(request)
     conn = _get_conn()
     by_type = {
         dt: n for dt, n in conn.execute(
@@ -2494,7 +2566,7 @@ class PublishLibraryRequest(BaseModel):
 
 
 @sync_router.post("/publish")
-async def sync_publish(req: PublishLibraryRequest):
+def sync_publish(req: PublishLibraryRequest):
     """El escritorio declara su biblioteca COMPLETA; lo que no esté, se borra.
 
     Por qué hace falta un endpoint aparte del push: el push manda CAMBIOS
@@ -2536,7 +2608,7 @@ async def sync_publish(req: PublishLibraryRequest):
     # En un hilo desde el 2026-12-25: con apply, cada tema que sobraba recorría
     # `device_seen` ENTERA (se borraba por `item_key`, que no tiene índice), y
     # Render no atendía a nadie mientras.
-    return await run_in_threadpool(_publicar_de, req, user_id)
+    return _publicar_de(req, user_id)
 
 
 def _publicar_de(req: PublishLibraryRequest, user_id: str) -> dict:
@@ -2621,7 +2693,8 @@ def _publicar_con(conn: sqlite3.Connection, req: PublishLibraryRequest,
 # ── CLEAR ─────────────────────────────────────────────────────
 
 @sync_router.delete("/clear")
-async def sync_clear(request: Request, device_id: Optional[str] = None):
+@en_su_hilo
+def sync_clear(request: Request, device_id: Optional[str] = None):
     """Vaciar sync.db, entera o lo de un aparato. SOLO admin, en los dos casos.
 
     Hasta el 2026-11-12 (auditoría, S1) el borrado de UN aparato no pedía la
@@ -2750,8 +2823,8 @@ def resumen_de_borrados(dias: int = 30) -> Dict[str, int]:
 def _borrar_la_cuenta(user_id: str, aparatos: List[str],
                       solicitud: str) -> Dict[str, int]:
     """Borra de sync.db lo de [user_id] y sus [aparatos], y deja sus lápidas,
-    en UNA transacción: o todo o nada. Con su propia conexión, porque va en
-    un hilo (`run_in_threadpool`) y la del módulo la usa el bucle a la vez."""
+    en UNA transacción: o todo o nada. Con su propia conexión, que se cierra
+    al acabar."""
     conn = sqlite3.connect(_DB_PATH, timeout=30.0)
     try:
         conn.execute("PRAGMA busy_timeout=30000")
@@ -2804,7 +2877,7 @@ class BorrarMisDatos(BaseModel):
 
 
 @sync_router.post("/borrar-mis-datos")
-async def sync_borrar_mis_datos(b: BorrarMisDatos, request: Request):
+def sync_borrar_mis_datos(b: BorrarMisDatos, request: Request):
     """Borra del servidor los datos de la cuenta de este aparato, a petición
     de su dueño. Exige el `X-Device-Token` del aparato SIEMPRE (aunque aún no
     se le exija para sincronizar): el secreto de la app se saca del binario, y
@@ -2832,13 +2905,12 @@ async def sync_borrar_mis_datos(b: BorrarMisDatos, request: Request):
     aparatos = sorted(set(_get_all_device_ids_for_user(conn, user_id))
                       | {b.device_id})
     solicitud = uuid.uuid4().hex
-    sync_n = await run_in_threadpool(
-        _borrar_la_cuenta, user_id, aparatos, solicitud)
+    sync_n = _borrar_la_cuenta(user_id, aparatos, solicitud)
 
     memoria: Dict[str, int] = {}
     if al_borrar_aparatos is not None:
         try:
-            memoria = await run_in_threadpool(al_borrar_aparatos, aparatos) or {}
+            memoria = al_borrar_aparatos(aparatos) or {}
         except Exception as e:  # noqa: BLE001 - las lápidas ya están
             # Lo de sync.db y las lápidas ya están: lo que falte de la memoria
             # lo termina la pasada del arranque (main.py), que repasa los
@@ -2873,7 +2945,8 @@ def _init_detected_table(conn: sqlite3.Connection):
 
 
 @sync_router.post("/detected-track")
-async def sync_push_detected_track(track: DetectedTrackSync):
+@en_su_hilo
+def sync_push_detected_track(track: DetectedTrackSync):
     """Sube un track detectado vía Shazam, etiquetado con user_id."""
     if not track.device_id or not track.artist or not track.title:
         return {"status": "error", "message": "device_id, artist y title requeridos"}
@@ -2913,7 +2986,7 @@ async def sync_push_detected_track(track: DetectedTrackSync):
 
 
 @sync_router.get("/detected-tracks/{device_id}")
-async def sync_pull_detected_tracks(
+def sync_pull_detected_tracks(
     device_id: str,
     since: Optional[str] = None,
     limit: int = 200,
@@ -2931,6 +3004,7 @@ async def sync_pull_detected_tracks(
     """
     conn = _get_conn()
     user_id = _require_user_id(conn, device_id)
+    limit = max(1, min(int(limit), 1000))
 
     try:
         if since:
@@ -2994,7 +3068,8 @@ class DeteccionBorrada(BaseModel):
 
 
 @sync_router.post("/detected-track/borrar")
-async def sync_borrar_deteccion(b: DeteccionBorrada):
+@en_su_hilo
+def sync_borrar_deteccion(b: DeteccionBorrada):
     """Quita una deteccion (o todas, `todas=true`) para TODA la cuenta
     (2026-10-01). Se marca con `borrado_at`, no se borra: el pull se lo dice
     a los demas aparatos (`borrados`). Volver a subirla (DESHACER, o volver a
@@ -3028,7 +3103,8 @@ async def sync_borrar_deteccion(b: DeteccionBorrada):
 
 
 @sync_router.delete("/detected-tracks/{device_id}")
-async def sync_clear_detected_tracks(device_id: str):
+@en_su_hilo
+def sync_clear_detected_tracks(device_id: str):
     """
     Borra TODOS los detected tracks del usuario asociado a este device_id.
     Multi-tenant: afecta a todos los devices vinculados al mismo user_id.
@@ -3078,7 +3154,8 @@ _MAX_SET_BYTES = 256 * 1024
 
 
 @sync_router.post("/listen-set")
-async def sync_push_listen_set(s: ListenSetSync):
+@en_su_hilo
+def sync_push_listen_set(s: ListenSetSync):
     """Sube (o sustituye) un set grabado con el modo set: nombre, hora de
     inicio y el tracklist con horas en `payload`. Por cuenta, como las
     detecciones: lo ve el escritorio del mismo usuario."""
@@ -3113,7 +3190,7 @@ async def sync_push_listen_set(s: ListenSetSync):
 
 
 @sync_router.get("/listen-sets/{device_id}")
-async def sync_pull_listen_sets(device_id: str, limit: int = 50):
+def sync_pull_listen_sets(device_id: str, limit: int = 50):
     """Los sets de la cuenta (de todos sus aparatos), el más nuevo primero."""
     conn = _get_conn()
     user_id = _require_user_id(conn, device_id)
@@ -3141,7 +3218,8 @@ async def sync_pull_listen_sets(device_id: str, limit: int = 50):
 
 
 @sync_router.delete("/listen-set/{device_id}/{set_id}")
-async def sync_delete_listen_set(device_id: str, set_id: str):
+@en_su_hilo
+def sync_delete_listen_set(device_id: str, set_id: str):
     """Borra un set de la cuenta (lo haya subido el aparato que sea)."""
     conn = _get_conn()
     user_id = _require_user_id(conn, device_id)
@@ -3162,7 +3240,7 @@ async def sync_delete_listen_set(device_id: str, set_id: str):
 # Protegidos por ADMIN_TOKEN (header Authorization: Bearer <token>)
 # Proporcionan acceso a TODOS los datos de TODOS los usuarios.
 
-async def _verify_admin(request: Request):
+def _verify_admin(request: Request):
     """Verifica ADMIN_TOKEN para endpoints admin de sync."""
     if not ADMIN_TOKEN:
         if os.getenv('RENDER') or os.getenv('RAILWAY_ENVIRONMENT'):
@@ -3184,7 +3262,7 @@ admin_sync_router = APIRouter(
 
 
 @admin_sync_router.get("/users")
-async def admin_list_users():
+def admin_list_users():
     """Lista todos los usuarios registrados con sus dispositivos y estadísticas."""
     conn = _get_conn()
 
@@ -3249,7 +3327,7 @@ async def admin_list_users():
 
 
 @admin_sync_router.get("/users/{user_id}")
-async def admin_get_user_data(user_id: str, data_type: Optional[str] = None):
+def admin_get_user_data(user_id: str, data_type: Optional[str] = None):
     """Obtiene TODOS los datos de un usuario específico. Vista detallada."""
     conn = _get_conn()
 
@@ -3319,7 +3397,7 @@ async def admin_get_user_data(user_id: str, data_type: Optional[str] = None):
 
 
 @admin_sync_router.get("/network")
-async def admin_network_overview():
+def admin_network_overview():
     """Vista de red completa: todos los usuarios, dispositivos, items, colectivos.
     Diseñada para el panel de administrador.
     """
@@ -3382,7 +3460,7 @@ async def admin_network_overview():
 
 
 @admin_sync_router.get("/device/{device_id}")
-async def admin_device_diagnosis(device_id: str):
+def admin_device_diagnosis(device_id: str):
     """Por que ESTE aparato no esta sincronizando. Una llamada, una respuesta.
 
     «El sync con el movil ha dejado de funcionar» no se podia contestar desde
@@ -3548,7 +3626,7 @@ async def admin_device_diagnosis(device_id: str):
 
 
 @admin_sync_router.get("/all-items")
-async def admin_all_items(
+def admin_all_items(
     data_type: Optional[str] = None,
     user_id: Optional[str] = None,
     limit: int = 500,

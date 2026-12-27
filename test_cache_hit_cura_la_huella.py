@@ -134,38 +134,9 @@ def test_la_regla_esta_en_save_track():
 
 
 # ============================================================================
-# LA HUELLA: si el audio esta delante, se le saca
+# LA HUELLA: si el audio esta delante, se le saca (subiendo un tema de verdad:
+# `test_analyze_de_principio_a_fin.py`)
 # ============================================================================
-
-def test_el_cache_hit_saca_la_huella_que_falta():
-    """El audio esta en `tmp_path` y se borra al retornar. Es la unica ocasion
-    en que el fichero de un track legado vuelve a estar a mano."""
-    src = _src('main.py')
-    i = src.index('existing_by_fp[\'filename\'] = file.filename')
-    tramo = src[i:i + 1400]
-    assert "if not existing_by_fp.get('chromaprint'):" in tramo
-    assert '_attach_acoustic(existing_by_fp, tmp_path)' in tramo
-    # Y antes de guardar, no despues.
-    assert tramo.index('_attach_acoustic') < tramo.index('db.save_track(')
-
-
-def test_solo_se_calcula_si_FALTA():
-    """fpcalc son ~2 s de CPU por track. Recalcular la huella de una fila que
-    ya la tiene es pagarlos en cada cache-hit para escribir lo mismo."""
-    src = _src('main.py')
-    i = src.index("if not existing_by_fp.get('chromaprint'):")
-    assert '_attach_acoustic' in src[i:i + 200]
-
-
-def test_el_fallback_de_render_tampoco_nace_sin_huella():
-    """Render manda su analisis pero no el chromaprint (es un blob que no
-    viaja en la respuesta). El audio sigue en `tmp_path`."""
-    src = _src('main.py')
-    i = src.index("to_save['analysis_json'] = json.dumps(render_cached)")
-    tramo = src[i:i + 800]
-    assert "if not to_save.get('chromaprint'):" in tramo
-    assert '_attach_acoustic(to_save, tmp_path)' in tramo
-
 
 def test_sigue_siendo_best_effort():
     """Si fpcalc no esta o falla, /analyze tiene que seguir respondiendo: la

@@ -9,11 +9,9 @@ cuenta entera (6,9 s medidos), con el único proceso de Render parado mientras.
 
     pytest test_el_pull_pagina_en_sql.py -v
 """
-import ast
 import inspect
 import os
 import tempfile
-import textwrap
 import uuid
 
 import pytest
@@ -129,13 +127,10 @@ class TestLoQueViaja:
 
 class TestFueraDelEventLoop:
     def test_la_ruta_manda_el_trabajo_a_un_hilo(self):
+        """Una ruta `def` la corre FastAPI en el threadpool (las demás, en
+        `test_nada_para_el_event_loop.py`)."""
         import sync_endpoints
-        arbol = ast.parse(textwrap.dedent(inspect.getsource(sync_endpoints.sync_pull)))
-        llamadas = [n.func.id for n in ast.walk(arbol)
-                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
-        assert "run_in_threadpool" in llamadas
-        # Y nada de leer sync_items en el propio bucle.
-        assert "FROM sync_items" not in inspect.getsource(sync_endpoints.sync_pull)
+        assert not inspect.iscoroutinefunction(sync_endpoints.sync_pull)
 
     def test_el_hilo_usa_su_propia_conexion(self):
         import sync_endpoints

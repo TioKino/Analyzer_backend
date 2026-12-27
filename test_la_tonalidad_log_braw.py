@@ -108,16 +108,16 @@ def test_los_dos_caminos_dan_la_misma_tonalidad_y_el_mismo_croma():
     assert np.abs(a - b).max() < 0.005
 
 
-def test_una_sola_cuenta_en_los_tres_sitios():
-    """El corto (`analyze_audio`), /identify y el de trozos llaman a la misma
-    función, y no queda ningún Krumhansl suelto calculando una tonalidad (los
+def test_una_sola_cuenta_en_los_dos_caminos():
+    """El corto (`analyze_audio`) y el de trozos llaman a la misma función
+    (/identify ya no mide nada, desde el 2026-12-27), y no queda ningún Krumhansl suelto calculando una tonalidad (los
     números de sus perfiles solo viven en `tonalidad.PERFILES`, para la
     sombra)."""
     with open('main.py', encoding='utf-8') as fh:
         main_src = fh.read()
     with open('chunked_analyzer.py', encoding='utf-8') as fh:
         trozos_src = fh.read()
-    assert main_src.count('tonalidad_del_audio(') == 2      # corto e /identify
+    assert main_src.count('tonalidad_del_audio(') == 1
     assert 'tonalidad_del_croma_log(croma_log_de_piezas(' in trozos_src
     for src in (main_src, trozos_src):
         assert '6.35, 2.23, 3.48' not in src

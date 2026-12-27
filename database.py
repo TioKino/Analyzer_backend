@@ -351,7 +351,7 @@ class AnalysisDB:
 
         ANTES era UNA conexion compartida (`self._conn`) con
         check_same_thread=False. Funcionaba solo porque todos sus usuarios
-        (community cues, search, search_collective_db) viven en el event loop
+        (community cues, search) viven en el event loop
         async, que los serializa. Pero el flag silencia el guard de sqlite3:
         el dia que alguien moviera un endpoint que usa `db.conn` a un
         threadpool (como ya hace /analyze con `analyze_audio`), o llamara a
@@ -1168,6 +1168,43 @@ class AnalysisDB:
             c.execute('SELECT * FROM tracks WHERE fingerprint = ? OR id = ?', (fingerprint, fingerprint))
             result = c.fetchone()
             return self._row_to_dict(result)
+        finally:
+            conn.close()
+
+    def poner_identidad(self, fingerprint: str, campos: Dict) -> bool:
+        """Pone a la fila de ese audio QUIÉN es (artista, título, álbum, sello,
+        año, ISRC, género, portada) sin tocar lo que se midió de él. Los campos
+        que no vienen se quedan como están. En una transacción: la fila se lee
+        y se escribe sin que otro la cambie entre medias."""
+        if not fingerprint or not campos:
+            return False
+        conn = self._open_conn()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            fila = None
+            for columna in ('fingerprint', 'id'):
+                fila = conn.execute(
+                    f'SELECT id, analysis_json FROM tracks WHERE {columna} = ?',
+                    (fingerprint,)).fetchone()
+                if fila:
+                    break
+            if not fila:
+                conn.rollback()
+                return False
+            try:
+                datos = json.loads(fila['analysis_json'] or '{}')
+            except ValueError:
+                datos = {}
+            datos.update(campos)
+            valores = {c: campos[c] for c in ('artist', 'title', 'genre', 'isrc')
+                       if c in campos}
+            valores['year'] = _anio_del_analisis(datos)
+            valores['analysis_json'] = json.dumps(datos)
+            conn.execute(
+                f"UPDATE tracks SET {', '.join(f'{c} = ?' for c in valores)} "
+                "WHERE id = ?", (*valores.values(), fila['id']))
+            conn.commit()
+            return True
         finally:
             conn.close()
 
@@ -2638,26 +2675,6 @@ class AnalysisDB:
         return result
 
     # ==================== BUSQUEDAS ====================
-
-    def search_by_artist_title(self, artist: str, title: str):
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            artist_pattern = f"%{artist.lower()}%"
-            title_pattern = f"%{title.lower()}%"
-
-            c.execute('''
-                SELECT * FROM tracks
-                WHERE LOWER(artist) LIKE ? AND LOWER(title) LIKE ?
-                ORDER BY analyzed_at DESC
-                LIMIT 10
-            ''', (artist_pattern, title_pattern))
-
-            results = c.fetchall()
-            return results
-        finally:
-            conn.close()
 
     def search_by_artist(self, artist: str, limit: int = 50) -> List[Dict]:
         conn = self._open_conn()

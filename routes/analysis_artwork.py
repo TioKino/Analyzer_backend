@@ -180,7 +180,7 @@ class AcousticClustersRequest(BaseModel):
 
 
 @router.post("/acoustic-clusters")
-async def acoustic_clusters(request: AcousticClustersRequest):
+def acoustic_clusters(request: AcousticClustersRequest):
     """Cluster acustico de un lote de huellas — para detectar DUPLICADOS.
 
     El caso que resuelve: el mismo tema en dos ficheros distintos (otro codec,
@@ -221,7 +221,7 @@ class AcousticPendingRequest(BaseModel):
 
 
 @router.post("/acoustic/pending")
-async def acoustic_pending(request: AcousticPendingRequest):
+def acoustic_pending(request: AcousticPendingRequest):
     """De este lote de huellas, cuales se pueden CURAR subiendo el audio.
 
     Es el paso previo del backfill que si funciona en el Mac App Store y en

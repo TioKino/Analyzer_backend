@@ -186,22 +186,28 @@ class TestBackfillFingerprintEntraEnLaMedida:
         assert r.status_code == 401
 
 
-class TestXOriginalPathSoloEnElMotorLocal:
-    """`X-Original-Path` es para un motor que corre en el mismo equipo que la
-    app. En Render, quien la mande elige una ruta del SERVIDOR para pasarla
-    por ffmpeg (en el cache-hit sin preview): se ignora."""
+class TestXOriginalPathNoLaLeeNadie:
+    """`X-Original-Path` decía dónde estaba el fichero en el disco del DJ, para
+    que el motor local cortara de ahí el preview. Desde el 2026-12-27 el preview
+    sale del fichero que se sube, así que ninguna petición elige una ruta de
+    este ordenador ni del servidor. Las apps publicadas la siguen mandando (va
+    en el CORS)."""
 
-    def test_en_render_se_ignora_antes_de_mirarla(self, app_mod):
-        import inspect
+    def test_ningun_fichero_la_lee(self):
+        import glob
 
-        fuente = inspect.getsource(app_mod._analizar)
-        i_cabecera = fuente.index('request.headers.get("X-Original-Path"')
-        i_render = fuente.index("os.getenv('RENDER')", i_cabecera)
-        i_uso = fuente.index("os.path.abspath(raw_original_path)")
-        assert i_cabecera < i_render < i_uso, (
-            "la guarda de RENDER tiene que ir entre leer la cabecera y usarla")
-        tramo = fuente[i_render:i_uso]
-        assert 'raw_original_path = ""' in tramo
+        aqui = os.path.dirname(os.path.abspath(__file__))
+        culpables = []
+        for ruta in glob.glob(os.path.join(aqui, '*.py')) \
+                + glob.glob(os.path.join(aqui, 'routes', '*.py')):
+            if os.path.basename(ruta).startswith('test_'):
+                continue
+            with open(ruta, encoding='utf-8') as fh:
+                for n, linea in enumerate(fh, 1):
+                    if 'x-original-path' in linea.lower() \
+                            and 'allow_headers' not in linea:
+                        culpables.append(f'{os.path.basename(ruta)}:{n}')
+        assert culpables == []
 
 
 # ── SEC-07: la blacklist de IPs no se salta con una cabecera ────────────

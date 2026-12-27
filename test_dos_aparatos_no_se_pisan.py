@@ -896,7 +896,8 @@ def test_de_un_analisis_no_se_guarda_otra_copia(client):
     assert se.soltar_copias_de_analisis(pausa_s=0) >= 1
     assert conn.execute(
         "SELECT COUNT(*) FROM device_seen WHERE payload IS NOT NULL "
-        "AND item_key LIKE '%|analysis|%'").fetchone()[0] == 0
+        "AND item_key LIKE '%|analysis|%' "
+        "AND item_key NOT LIKE '%|all_analysis'").fetchone()[0] == 0
     assert conn.execute(
         "SELECT COUNT(*) FROM device_seen WHERE payload IS NOT NULL "
         "AND device_id = ?", (movil.id,)).fetchone()[0] == 1

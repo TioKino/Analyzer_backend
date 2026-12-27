@@ -119,14 +119,3 @@ def test_recognize_no_entra(db):
     ap = db.acoustic_gap_breakdown()['devices_last_7d']
     assert ap['analyzed_ok']['by_platform'] == {}
     assert ap['failed_fallback']['by_platform'] == {}
-
-
-def test_el_fallback_de_analyze_sella_la_plataforma():
-    # Sin esto, `by_platform` del fallback sería siempre `unknown`.
-    src = open(os.path.join(os.path.dirname(__file__), 'main.py'),
-               encoding='utf-8').read()
-    i = src.index("track_data['analysis_status'] = 'failed'")
-    antes_de_guardar = src[i:src.index('db.save_track(track_data)', i)]
-    assert "track_data['platform'] = client_platform(request)" in antes_de_guardar
-    # Y el motor sigue SIN sellarse, que es otra decisión (ver /analyze).
-    assert "track_data['engine_source']" not in antes_de_guardar

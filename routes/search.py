@@ -457,7 +457,7 @@ async def search_analyzed_batch(lote: LoteDeFichas):
 # ==================== ENDPOINTS DE BIBLIOTECA ====================
 
 @search_router.get("/library/all")
-async def get_all_tracks(request: Request, limit: int = Query(1000, ge=1, le=5000)):
+def get_all_tracks(request: Request, limit: int = Query(1000, ge=1, le=5000)):
     """Volcado completo de la base colectiva. SOLO admin.
 
     Devolvía hasta 5000 tracks con sus fingerprints a cualquiera que llamara.
@@ -475,7 +475,7 @@ async def get_all_tracks(request: Request, limit: int = Query(1000, ge=1, le=500
 
 
 @search_router.delete("/track/{track_id}")
-async def delete_track(track_id: str, request: Request):
+def delete_track(track_id: str, request: Request):
     """Eliminar un track de la base de datos. SOLO admin.
 
     `tracks` es la memoria colectiva COMPARTIDA por todos los usuarios, no la

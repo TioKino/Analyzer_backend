@@ -149,15 +149,6 @@ def test_los_pre_instrumentacion_se_VEN_como_unknown(tmp_path):
 # EL CABLEADO
 # ============================================================================
 
-def test_analyze_sella_la_plataforma():
-    """Se comprueba sobre el fuente: montar una peticion real de /analyze en un
-    test exige un audio y librosa entero."""
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           'main.py'), encoding='utf-8') as f:
-        src = f.read()
-    assert "track_data['platform'] = client_platform(request)" in src
-
-
 def test_save_track_escribe_la_columna():
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            'database.py'), encoding='utf-8') as f:

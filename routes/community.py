@@ -164,7 +164,7 @@ class BeatGridCorrectionRequest(BaseModel):
     original_bpm: float = 0.0
 
 @community_router.post("/community/beat-grid")
-async def submit_beat_grid_correction(request: BeatGridCorrectionRequest, http: Request):
+def submit_beat_grid_correction(request: BeatGridCorrectionRequest, http: Request):
     """Recibe correccion de beat grid de un DJ"""
     _guard_vote_source(http, request.fingerprint, request.device_id)
     try:
@@ -185,7 +185,7 @@ async def submit_beat_grid_correction(request: BeatGridCorrectionRequest, http: 
         raise HTTPException(500, "Error interno")
 
 @community_router.get("/community/beat-grid/{fingerprint}")
-async def get_community_beat_grid(fingerprint: str):
+def get_community_beat_grid(fingerprint: str):
     """Obtiene la correccion promedio de la comunidad"""
     try:
         result = db.get_community_beat_grid(fingerprint)
@@ -350,7 +350,7 @@ def _community_override_response(fingerprint: str, field: str) -> dict:
 
 
 @community_router.post("/community/override")
-async def submit_community_override(request: CommunityOverrideRequest, http: Request = None):
+def submit_community_override(request: CommunityOverrideRequest, http: Request = None):
     """Recibe un voto de un DJ sobre cualquier campo categorico de un track.
 
     Campos soportados: track_type, key, camelot, genre, subgenre.
@@ -387,7 +387,7 @@ async def submit_community_override(request: CommunityOverrideRequest, http: Req
 
 
 @community_router.get("/community/override/{field}/{fingerprint}")
-async def get_community_override(field: str, fingerprint: str):
+def get_community_override(field: str, fingerprint: str):
     """Devuelve consensus + distribucion de votos para (field, fingerprint)."""
     if field not in COMMUNITY_VALID_FIELDS:
         raise HTTPException(400, f"field no soportado: {field}")
@@ -405,7 +405,7 @@ async def get_community_override(field: str, fingerprint: str):
 
 
 @community_router.delete("/community/override/{field}/{fingerprint}")
-async def delete_community_override(field: str, fingerprint: str, device_id: str):
+def delete_community_override(field: str, fingerprint: str, device_id: str):
     """Retira el voto del device sobre (field, fingerprint). Fase 5.5.
 
     Idempotente: si el voto no existia, devuelve 200 con deleted=False. Asi
@@ -485,7 +485,7 @@ _TIPOS_DE_NOTA = {'general', 'technique', 'mixing', 'warning'}
 
 
 @community_router.post("/community/notes")
-async def post_community_note(req: CommunityNoteRequest, http: Request = None):
+def post_community_note(req: CommunityNoteRequest, http: Request = None):
     """Un DJ deja una nota publica en un track (visible para todos)."""
     if not req.note_text.strip():
         raise HTTPException(400, "note_text vacio")
@@ -527,7 +527,7 @@ async def post_community_note(req: CommunityNoteRequest, http: Request = None):
 
 
 @community_router.get("/community/notes/{fingerprint}")
-async def get_community_notes(fingerprint: str):
+def get_community_notes(fingerprint: str):
     """Devuelve todas las notas de la comunidad para un track."""
     try:
         notes = db.get_community_notes(fingerprint)
@@ -550,7 +550,7 @@ def lleva_un_enlace(texto) -> bool:
 
 
 @community_router.post("/community/notes/{note_id}/denunciar")
-async def denunciar_nota(note_id: int, device_id: str = "", http: Request = None):
+def denunciar_nota(note_id: int, device_id: str = "", http: Request = None):
     """Denuncia una nota pública (auditoría S2, 2026-11-13). Una por
     denunciante —el aparato si lo manda, el hash de la IP si no—, y con
     `NOTA_OCULTA_CON_DENUNCIAS` distintos la nota deja de servirse. Quien la
@@ -575,7 +575,7 @@ async def denunciar_nota(note_id: int, device_id: str = "", http: Request = None
 
 
 @community_router.post("/community/notes/{note_id}/upvote")
-async def upvote_note(note_id: int, device_id: str = "", http: Request = None):
+def upvote_note(note_id: int, device_id: str = "", http: Request = None):
     """Sube un voto a una nota comunitaria. Uno por votante.
 
     `device_id` es opcional para no romper al cliente actual, que llama sin
@@ -600,7 +600,7 @@ async def upvote_note(note_id: int, device_id: str = "", http: Request = None):
 
 
 @community_router.post("/community/rate")
-async def rate_track_endpoint(req: TrackRatingRequest, http: Request = None):
+def rate_track_endpoint(req: TrackRatingRequest, http: Request = None):
     """Un DJ puntua un track (1-5 estrellas). Una valoracion por DJ por track.
     rating=0 QUITA la valoracion del DJ (toggle off desde la UI).
 
@@ -622,7 +622,7 @@ async def rate_track_endpoint(req: TrackRatingRequest, http: Request = None):
 
 
 @community_router.get("/community/popularity/{fingerprint}")
-async def get_popularity(fingerprint: str, device_id: str = ""):
+def get_popularity(fingerprint: str, device_id: str = ""):
     """Devuelve popularidad + rating medio + tu rating para un track."""
     try:
         pop = db.get_track_popularity(fingerprint)
@@ -643,7 +643,7 @@ class MyRatingsBatchRequest(BaseModel):
 
 
 @community_router.post("/community/my-ratings/batch")
-async def get_my_ratings_batch(req: MyRatingsBatchRequest):
+def get_my_ratings_batch(req: MyRatingsBatchRequest):
     """Rating PROPIO (de este device_id) de varios tracks en UNA llamada. Lo usa
     la columna de rating personal de la libreria desktop. Devuelve {fingerprint:
     rating}; los no valorados por este device no aparecen (cliente asume 0)."""
@@ -661,7 +661,7 @@ class LibraryUpdatesRequest(BaseModel):
 
 
 @community_router.post("/community/library-updates")
-async def get_library_updates(req: LibraryUpdatesRequest):
+def get_library_updates(req: LibraryUpdatesRequest):
     """MEMORIA COLECTIVA — que gano MI biblioteca desde `since`.
 
     Gancho de retencion (FASE 4 del RETENTION_PLAN): el cliente manda los

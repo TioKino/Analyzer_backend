@@ -121,7 +121,6 @@ def test_nadie_llama_a_beat_track_a_pelo(fichero):
 
 def test_los_sitios_usan_el_helper():
     assert 'beat_track_seguro(y, sr)' in _src('main.py')
-    assert 'beat_track_seguro(y_full, sr_full)' in _src('main.py')
     # Los temas largos: desde el 2026-10-06 ya no hay un `beat_track` por
     # trozo (cada uno con su BPM y un 120 de defecto si fallaba) sino uno
     # sobre la envolvente del tema entero, cosida (`rasgos_del_tema`).

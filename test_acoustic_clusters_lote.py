@@ -150,7 +150,7 @@ def test_el_endpoint_existe_y_tiene_tope():
     por su limite de variables."""
     src = _src('routes/analysis_artwork.py')
     assert '@router.post("/acoustic-clusters")' in src
-    i = src.index('async def acoustic_clusters(')
+    i = src.index('def acoustic_clusters(')
     fn = src[i:i + 1800]
     assert 'len(fps) > 500' in fn
     assert 'Máximo 500' in fn
@@ -158,7 +158,7 @@ def test_el_endpoint_existe_y_tiene_tope():
 
 def test_el_endpoint_separa_las_sin_cluster():
     src = _src('routes/analysis_artwork.py')
-    i = src.index('async def acoustic_clusters(')
+    i = src.index('def acoustic_clusters(')
     fn = src[i:i + 1800]
     assert '"without_cluster": sin_cluster' in fn
     assert '"clusters": clusters' in fn

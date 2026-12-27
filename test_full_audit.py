@@ -336,17 +336,6 @@ class TestR001_TodoElRepoParsea:
         assert not culpables, f"comillas tipogr\u00e1ficas en: {', '.join(culpables)}"
 
 
-class TestR003_CollectiveDBSearch:
-    """R-003: search_collective_db no da 'no such column' SQLite error"""
-
-    def test_collective_search_no_column_error(self, seed_track):
-        """Busca en BD colectiva sin error de columna inexistente"""
-        from main import search_collective_db
-        # Must not raise sqlite3.OperationalError about missing columns
-        result = search_collective_db("Deadmau5", "Strobe")
-        assert result is not None or result is None  # Any result is fine, just no crash
-
-
 class TestR004_CachedAnalysisExtraFields:
     """R-004: AnalysisResult con campos extra no crashea"""
 

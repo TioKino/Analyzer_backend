@@ -433,7 +433,7 @@ def register_community_endpoints(app, db):
 
     @app.post("/community-cues", response_model=dict)
     @app.post("/community/cues", response_model=dict)  # alias: el cliente llama con barra
-    async def upload_community_cues(upload: CueUpload, http: Request = None):
+    def upload_community_cues(upload: CueUpload, http: Request = None):
         """
         Un DJ sube sus cues para un track (por fingerprint).
         Se borran cues anteriores del mismo device_id para ese fingerprint
@@ -502,7 +502,7 @@ def register_community_endpoints(app, db):
             return {"status": "error", "message": str(e)}
 
     @app.post("/community/cues/batch", response_model=dict)
-    async def upload_community_cues_batch(upload: CueBatchUpload,
+    def upload_community_cues_batch(upload: CueBatchUpload,
                                           http: Request):
         """Los cues de muchos temas de un aparato, de una vez.
 
@@ -578,7 +578,7 @@ def register_community_endpoints(app, db):
 
     @app.get("/community-cues/{fingerprint}", response_model=CommunityResponse)
     @app.get("/community/cues/{fingerprint}", response_model=CommunityResponse)  # alias barra
-    async def get_community_cues(fingerprint: str, also: Optional[str] = None):
+    def get_community_cues(fingerprint: str, also: Optional[str] = None):
         """
         Obtiene las zonas comunitarias agregadas para un track.
         Solo devuelve zonas con >= 2 DJs de acuerdo.

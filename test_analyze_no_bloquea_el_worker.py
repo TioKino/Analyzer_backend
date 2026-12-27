@@ -77,9 +77,9 @@ def test_analizar_no_llama_en_el_event_loop_a_nada_que_bloquee():
     for nombre in ('calculate_fingerprint', 'generate_preview_snippet',
                    '_fetch_render_cache', '_mejorar_con_la_comunidad'):
         assert nombre in cuerpo, nombre
-    assert cuerpo.count('_attach_acoustic(') == 4, (
-        'las cuatro curas/huellas de siempre: atajo por nombre, por huella, '
-        'fallback a Render y análisis nuevo'
+    assert cuerpo.count('_attach_acoustic(') == 3, (
+        'las tres veces que se saca la huella: acierto de caché sin ella, lo '
+        'que trae Render y el análisis nuevo'
     )
 
 

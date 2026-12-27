@@ -37,6 +37,7 @@ que nadie pueda comprar nada.
 import logging
 import os
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -54,9 +55,21 @@ logger = logging.getLogger(__name__)
 # «no renovará», y sigue siendo Pro hasta que caduque: solo quita Pro si es
 # una devolución (`cancel_reason` CUSTOMER_SUPPORT). EXPIRATION lo quita.
 _DAN_PRO = {"INITIAL_PURCHASE", "NON_RENEWING_PURCHASE", "RENEWAL",
-            "UNCANCELLATION", "PRODUCT_CHANGE", "TEMPORARY_ENTITLEMENT_GRANT"}
+            "UNCANCELLATION", "PRODUCT_CHANGE", "TEMPORARY_ENTITLEMENT_GRANT",
+            "REFUND_REVERSED"}
 _DEVOLUCION = {"CUSTOMER_SUPPORT"}
 _ANONIMO = "$RCAnonymousID:"
+
+# Avisos que se leyeron y no cambiaron nada, casi siempre por una variable de
+# Render (la de sandbox, el nombre del derecho) o porque RevenueCat no
+# contestó. Si el mismo aviso vuelve —RevenueCat lo reintenta, o el owner lo
+# reenvía desde su panel tras arreglar la variable— se aplica. Hasta el
+# 2026-12-26 contaba como «repetido» y la compra se quedaba sin apuntar.
+_SIN_APLICAR = ("sandbox_ignorado", "otro_derecho", "sin_cuenta", "sin_compra",
+                "traspaso_sin_ids", "traspaso:0")
+
+# Un aviso cada vez: dos hilos con la misma compra la mirarían a la vez.
+_cerrojo = threading.Lock()
 
 
 def decide_el_servidor() -> bool:
@@ -95,7 +108,8 @@ def init_tables(conn: sqlite3.Connection) -> None:
             caduca_at       TEXT,
             revocada_at     TEXT,
             nota            TEXT,
-            actualizada_at  TEXT NOT NULL
+            actualizada_at  TEXT NOT NULL,
+            evento_at       TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_pro_compras_user ON pro_compras(user_id);
         CREATE INDEX IF NOT EXISTS idx_pro_compras_app_user
@@ -108,6 +122,9 @@ def init_tables(conn: sqlite3.Connection) -> None:
             recibido_at  TEXT NOT NULL
         );
     """)
+    columnas = {f[1] for f in conn.execute("PRAGMA table_info(pro_compras)")}
+    if "evento_at" not in columnas:
+        conn.execute("ALTER TABLE pro_compras ADD COLUMN evento_at TEXT")
 
 
 # ── Leer ─────────────────────────────────────────────────────────────────────
@@ -171,15 +188,16 @@ def aplicar_evento(conn: sqlite3.Connection, evento: Dict) -> str:
     `pro_eventos`). Un aviso ya visto no hace nada."""
     evento_id = str(evento.get("id") or "")
     tipo = str(evento.get("type") or "")
-    if evento_id and conn.execute(
-            "SELECT 1 FROM pro_eventos WHERE evento_id = ?",
-            (evento_id,)).fetchone():
+    antes = conn.execute(
+        "SELECT resultado FROM pro_eventos WHERE evento_id = ?",
+        (evento_id,)).fetchone() if evento_id else None
+    if antes and antes[0] not in _SIN_APLICAR:
         return "repetido"
 
     resultado = _aplicar(conn, evento, tipo)
     if evento_id:
         conn.execute(
-            "INSERT OR IGNORE INTO pro_eventos "
+            "INSERT OR REPLACE INTO pro_eventos "
             "(evento_id, tipo, resultado, recibido_at) VALUES (?, ?, ?, ?)",
             (evento_id, tipo, resultado, _ahora()))
     conn.commit()
@@ -216,44 +234,51 @@ def _aplicar(conn: sqlite3.Connection, ev: Dict, tipo: str) -> str:
                     or ev.get("transaction_id") or "")
     if not compra_id:
         return "sin_compra"
+    if tipo == "CANCELLATION" and ev.get("cancel_reason") not in _DEVOLUCION:
+        return "no_renovara"
+    if tipo not in _DAN_PRO and tipo not in ("CANCELLATION", "EXPIRATION"):
+        return "ignorado"
 
-    if tipo in _DAN_PRO:
-        app_user = str(ev.get("app_user_id") or "")
-        cuenta = _cuenta_de(conn, [app_user, str(ev.get("original_app_user_id")
-                                                 or ""),
-                                   *[str(a) for a in ev.get("aliases") or []]])
-        if not cuenta:
-            return "sin_cuenta"
-        conn.execute(
-            "INSERT INTO pro_compras (compra_id, user_id, app_user_id, producto,"
-            " tienda, entorno, comprada_at, caduca_at, revocada_at,"
-            " actualizada_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) "
-            "ON CONFLICT(compra_id) DO UPDATE SET caduca_at = excluded.caduca_at,"
-            " producto = excluded.producto, revocada_at = NULL,"
-            " actualizada_at = excluded.actualizada_at",
-            (compra_id, cuenta, app_user or cuenta, ev.get("product_id"),
-             ev.get("store"), ev.get("environment"),
-             _de_ms(ev.get("purchased_at_ms")) or ahora,
-             _de_ms(ev.get("expiration_at_ms")), ahora))
-        return "concedido"
+    # Los avisos no llegan siempre en orden: RevenueCat reintenta durante más
+    # de una hora el que falló (un deploy), y el de la devolución puede llegar
+    # antes que el de la compra. Manda CUÁNDO pasó cada cosa, no cuándo llega:
+    # uno más viejo que el último aplicado a esa compra no la toca. Hasta el
+    # 2026-12-26, una compra que llegaba tarde devolvía Pro a quien ya tenía su
+    # dinero, y una devolución que llegaba antes se perdía.
+    cuando = _de_ms(ev.get("event_timestamp_ms")) or ahora
+    fila = conn.execute("SELECT evento_at FROM pro_compras WHERE compra_id = ?",
+                        (compra_id,)).fetchone()
+    if fila and fila[0] and cuando < fila[0]:
+        return "llega_tarde"
 
-    if tipo == "CANCELLATION":
-        if ev.get("cancel_reason") not in _DEVOLUCION:
-            return "no_renovara"
-        n = conn.execute(
-            "UPDATE pro_compras SET revocada_at = ?, actualizada_at = ? "
-            "WHERE compra_id = ?", (ahora, ahora, compra_id)).rowcount
-        return f"devuelto:{n}"
-
+    app_user = str(ev.get("app_user_id") or "")
+    cuenta = _cuenta_de(conn, [app_user, str(ev.get("original_app_user_id")
+                                             or ""),
+                               *[str(a) for a in ev.get("aliases") or []]])
+    if not fila and not cuenta:
+        return "sin_cuenta"
+    caduca = _de_ms(ev.get("expiration_at_ms"))
     if tipo == "EXPIRATION":
-        n = conn.execute(
-            "UPDATE pro_compras SET caduca_at = ?, actualizada_at = ? "
-            "WHERE compra_id = ?",
-            (_de_ms(ev.get("expiration_at_ms")) or ahora, ahora,
-             compra_id)).rowcount
-        return f"caducado:{n}"
-
-    return "ignorado"
+        caduca = caduca or ahora
+    revocada = cuando if tipo == "CANCELLATION" else None
+    conn.execute(
+        "INSERT INTO pro_compras (compra_id, user_id, app_user_id, producto,"
+        " tienda, entorno, comprada_at, caduca_at, revocada_at,"
+        " actualizada_at, evento_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        # La cuenta no se toca: la compra pudo mudarse (TRANSFER, vincular).
+        "ON CONFLICT(compra_id) DO UPDATE SET " + {
+            "CANCELLATION": "revocada_at = excluded.revocada_at,",
+            "EXPIRATION": "caduca_at = excluded.caduca_at,",
+        }.get(tipo, "caduca_at = excluded.caduca_at, producto = "
+                    "excluded.producto, revocada_at = NULL,") +
+        " actualizada_at = excluded.actualizada_at,"
+        " evento_at = excluded.evento_at",
+        (compra_id, cuenta or "", app_user or cuenta or "",
+         ev.get("product_id"), ev.get("store"), ev.get("environment"),
+         _de_ms(ev.get("purchased_at_ms")) or ahora, caduca, revocada, ahora,
+         cuando))
+    return {"CANCELLATION": f"devuelto:{1 if fila else 0}",
+            "EXPIRATION": f"caducado:{1 if fila else 0}"}.get(tipo, "concedido")
 
 
 # ── Rutas ────────────────────────────────────────────────────────────────────
@@ -277,18 +302,28 @@ async def pro_revenuecat(request: Request):
         assert isinstance(evento, dict)
     except Exception:  # noqa: BLE001
         raise HTTPException(400, "cuerpo sin event")
+    resultado = await run_in_threadpool(_tramitar, evento)
+    logger.info(f"[Pro] aviso {evento.get('type')} "
+                f"({evento.get('store')}): {resultado}")
+    if resultado.endswith(":sin_revenuecat") and os.getenv("REVENUECAT_API_KEY"):
+        # Quien pagó y restauró compras se quedaría sin Pro: que lo reintente.
+        raise HTTPException(503, "RevenueCat no contesta: reintentar")
+    return {"ok": True, "resultado": resultado}
+
+
+@sync_endpoints.en_su_hilo
+def _tramitar(evento: Dict) -> str:
     conn = sync_endpoints._get_conn()
-    resultado = aplicar_evento(conn, evento)
+    with _cerrojo:
+        resultado = aplicar_evento(conn, evento)
     if resultado == "traspaso:0":
         # «Restaurar compras» en una cuenta cuya compra ya no está aquí
         # (la borró «Borrar mis datos de la nube»): la pide a RevenueCat.
         hacia = _cuenta_de(conn, list(evento.get("transferred_to") or []))
         if hacia:
-            sub = await run_in_threadpool(_pedir_a_revenuecat, hacia)
-            resultado += ":" + rehacer_desde_revenuecat(conn, hacia, sub)
-    logger.info(f"[Pro] aviso {evento.get('type')} "
-                f"({evento.get('store')}): {resultado}")
-    return {"ok": True, "resultado": resultado}
+            resultado += ":" + rehacer_desde_revenuecat(
+                conn, hacia, _pedir_a_revenuecat(hacia))
+    return resultado
 
 
 def _pedir_a_revenuecat(cuenta: str) -> Optional[Dict]:
@@ -317,7 +352,7 @@ def rehacer_desde_revenuecat(conn: sqlite3.Connection, cuenta: str,
     """Apunta la compra de `cuenta` según RevenueCat, si tiene el derecho
     activo. Es lo único que devuelve Pro a quien borró sus datos de la nube y
     restauró compras: el traspaso no encuentra filas que mudar. `sub` es lo
-    que contestó `_pedir_a_revenuecat` (fuera del event loop)."""
+    que contestó `_pedir_a_revenuecat`."""
     if sub is None:
         return "sin_revenuecat"
     derecho = (sub.get("entitlements") or {}).get(_entitlement())
@@ -335,15 +370,18 @@ def rehacer_desde_revenuecat(conn: sqlite3.Connection, cuenta: str,
     conn.execute(
         "INSERT INTO pro_compras (compra_id, user_id, app_user_id, producto,"
         " tienda, entorno, comprada_at, caduca_at, revocada_at, nota,"
-        " actualizada_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?) "
+        " actualizada_at, evento_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?) "
         "ON CONFLICT(compra_id) DO UPDATE SET user_id = excluded.user_id,"
         " app_user_id = excluded.app_user_id, revocada_at = NULL,"
-        " actualizada_at = excluded.actualizada_at",
+        " caduca_at = excluded.caduca_at,"
+        " actualizada_at = excluded.actualizada_at,"
+        " evento_at = excluded.evento_at",
         (compra_id, cuenta, cuenta, producto,
          str(compra.get("store") or "").upper() or None,
          "SANDBOX" if compra.get("is_sandbox") else "PRODUCTION",
          derecho.get("purchase_date") or ahora, caduca,
-         "rehecha desde RevenueCat", ahora))
+         "rehecha desde RevenueCat", ahora, ahora))
     conn.commit()
     return "rehecha"
 
@@ -353,7 +391,7 @@ class EstadoPro(BaseModel):
 
 
 @pro_router.post("/pro/estado")
-async def pro_estado(b: EstadoPro, request: Request):
+def pro_estado(b: EstadoPro, request: Request):
     """Si la cuenta de este aparato tiene Pro. Pide su `X-Device-Token`
     siempre: contesta con la cuenta, que es el id con el que la app compra."""
     conn = sync_endpoints._get_conn()
@@ -423,7 +461,8 @@ class Conceder(BaseModel):
 
 
 @admin_pro_router.post("/conceder")
-async def admin_conceder(b: Conceder):
+@sync_endpoints.en_su_hilo
+def admin_conceder(b: Conceder):
     conn = sync_endpoints._get_conn()
     cuenta = b.user_id or (sync_endpoints._get_user_id_for_device(
         conn, b.device_id) if b.device_id else None)
@@ -451,13 +490,14 @@ class Retirar(BaseModel):
 
 
 @admin_pro_router.post("/retirar")
-async def admin_retirar(b: Retirar):
+@sync_endpoints.en_su_hilo
+def admin_retirar(b: Retirar):
     conn = sync_endpoints._get_conn()
     ahora = _ahora()
     n = conn.execute(
-        "UPDATE pro_compras SET revocada_at = ?, actualizada_at = ? "
-        "WHERE compra_id = ? AND revocada_at IS NULL",
-        (ahora, ahora, b.compra_id)).rowcount
+        "UPDATE pro_compras SET revocada_at = ?, actualizada_at = ?, "
+        "evento_at = ? WHERE compra_id = ? AND revocada_at IS NULL",
+        (ahora, ahora, ahora, b.compra_id)).rowcount
     conn.commit()
     if not n:
         raise HTTPException(404, "esa compra no está o ya estaba retirada")
@@ -465,7 +505,7 @@ async def admin_retirar(b: Retirar):
 
 
 @admin_pro_router.get("")
-async def admin_lista():
+def admin_lista():
     """Cuántas cuentas tienen Pro, por tienda, y las últimas 50 compras."""
     conn = sync_endpoints._get_conn()
     ahora = _ahora()

@@ -249,8 +249,8 @@ def test_el_pre_check_no_da_por_hecho_un_fallo_que_se_reintenta(client, app_mod)
 def test_las_tres_puertas_miran_la_regla():
     from pathlib import Path
     main_src = Path('main.py').read_text(encoding='utf-8')
-    assert main_src.count('analisis_fallido.se_reintenta(') == 2, (
-        'los dos atajos de caché de /analyze (por nombre y por huella)')
+    assert main_src.count('analisis_fallido.se_reintenta(') == 1, (
+        'el atajo de caché de /analyze')
     # Va en el resultado, así que se guarda (`model_dump`) y se contesta.
     assert "result.fallo = (analisis_fallido.ILEGIBLE" in main_src
     assert "track_data['intentos_fallidos']" in main_src

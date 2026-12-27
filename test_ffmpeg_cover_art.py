@@ -95,7 +95,10 @@ class TestPreviewSnippet:
         assert cmd[_index_of(cmd, '-t') + 1] == '6'
         assert cmd[_index_of(cmd, '-ac') + 1] == '1'
         assert cmd[_index_of(cmd, '-ar') + 1] == '22050'
-        assert cmd[-1].endswith('.mp3')
+        # A un temporal propio, que se renombra al acabar: por eso hay que decir
+        # el formato (el nombre termina en `.tmp`).
+        assert cmd[_index_of(cmd, '-f') + 1] == 'mp3'
+        assert '.mp3.' in cmd[-1] and cmd[-1].endswith('.tmp')
 
 
 class TestAuddClip:

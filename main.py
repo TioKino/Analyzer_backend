@@ -59,7 +59,7 @@ import threading
 import time
 import uuid
 import asyncio
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 # Logger global del modulo, definido temprano para que las llamadas
 # logger.info/warning/error en el codigo de inicializacion no fallen
@@ -908,7 +908,7 @@ class ClientErrorPayload(BaseModel):
 
 
 @app.post("/client-error")
-async def report_client_error(payload: ClientErrorPayload, request: Request):
+def report_client_error(payload: ClientErrorPayload, request: Request):
     """Recibe un error del cliente y lo persiste en analysis_errors.
 
     El cliente envia error_class + msg + stack truncados y un context que
@@ -978,7 +978,7 @@ class ClientEventPayload(BaseModel):
 
 
 @app.post("/client-event")
-async def report_client_event(payload: ClientEventPayload, request: Request):
+def report_client_event(payload: ClientEventPayload, request: Request):
     """Recibe un evento de uso del cliente y lo persiste en `events`.
 
     Espeja /client-error: fire-and-forget (202 siempre que la forma sea valida),
@@ -1236,80 +1236,6 @@ app.include_router(lookup_router)
 
 # Crear directorio de cach(c) para artwork
 os.makedirs(ARTWORK_CACHE_DIR, exist_ok=True)
-
-# ==================== BUSQUEDA EN BD COLECTIVA ====================
-
-def search_collective_db(artist: str, title: str) -> Optional[Dict]:
-    """
-    Busca BPM y Key en nuestra BD colectiva.
-    Si otro usuario ya analiz este track con (c)xito, usamos esos datos.
-    """
-    try:
-        # Normalizar para bsqueda
-        clean_artist = artist.lower().strip()
-        clean_title = re.sub(r'\s*\(?(Original Mix|Extended Mix|Radio Edit|Remix)\)?', '', title, flags=re.IGNORECASE).lower().strip()
-        
-        # Buscar en BD por artista y ttulo similar
-        conn = db.conn
-        cursor = conn.cursor()
-        
-        # Bsqueda exacta primero
-        # Only query columns that exist in the tracks table schema
-        cursor.execute("""
-            SELECT bpm, key, camelot, duration, genre, analysis_json
-            FROM tracks
-            WHERE LOWER(artist) = ? AND LOWER(title) LIKE ?
-            AND bpm IS NOT NULL AND bpm > 0
-            ORDER BY analyzed_at DESC
-            LIMIT 1
-        """, (clean_artist, f"%{clean_title}%"))
-
-        row = cursor.fetchone()
-
-        if not row:
-            # Bsqueda ms flexible
-            cursor.execute("""
-                SELECT bpm, key, camelot, duration, genre, analysis_json
-                FROM tracks
-                WHERE LOWER(artist) LIKE ? AND LOWER(title) LIKE ?
-                AND bpm IS NOT NULL AND bpm > 0
-                ORDER BY analyzed_at DESC
-                LIMIT 1
-            """, (f"%{clean_artist}%", f"%{clean_title}%"))
-            row = cursor.fetchone()
-
-        if row:
-            # Extract label, bpm_source, key_source from analysis_json if available
-            label = None
-            bpm_source = None
-            key_source = None
-            if row[5]:
-                try:
-                    aj = json.loads(row[5])
-                    label = aj.get('label')
-                    bpm_source = aj.get('bpm_source')
-                    key_source = aj.get('key_source')
-                except (json.JSONDecodeError, TypeError):
-                    pass
-            result = {
-                'bpm': row[0],
-                'key': row[1],
-                'camelot': row[2],
-                'duration': row[3],
-                'genre': row[4],
-                'label': label,
-                'bpm_source': bpm_source,
-                'key_source': key_source,
-                'source': 'collective_db'
-            }
-            return result
-        
-        return None
-        
-    except Exception as e:
-        logger.error(f" Error buscando en BD colectiva: {e}")
-        return None
-
 
 # ==================== MODELOS ====================
 
@@ -2006,6 +1932,10 @@ def _identidad_y_genero(file_path: str, fingerprint: Optional[str],
     # Beatport iba por aqui y se elimino (WAF de Cloudflare).
     audd_artwork = None  # portada exacta del match AudD (apple_music/deezer/spotify)
     audd_isrc = None  # el ISRC de la grabacion que AudD identifico (`isrc_de_audd`)
+    album = None
+    # Quién dice cómo se llama: 'verificada' (Shazam), 'audd' o None (las
+    # etiquetas, el nombre del fichero o su grupo).
+    identificado_por = 'verificada' if ya_se_sabe else None
     # «Limpiar metadata» tiene su cupo POR CUENTA (`_cupo_de_limpiar`) y su
     # techo total (`LIMPIAR_AUDD_TOTAL_DIA`); el automático, `AUDD_DAILY_CAP`.
     cupo_de_limpiar = None
@@ -2036,6 +1966,8 @@ def _identidad_y_genero(file_path: str, fingerprint: Optional[str],
                 origen='limpiar' if force_audd else None,
             )
             if audd_track:
+                identificado_por = 'audd'
+                album = audd_track.get('album')
                 audd_isrc = isrc_de_audd(audd_track)
                 if audd_track.get('artist'):
                     artist_name = audd_track['artist']
@@ -2075,6 +2007,7 @@ def _identidad_y_genero(file_path: str, fingerprint: Optional[str],
         # (vale aunque el nombre de las etiquetas sea limpio).
         'audd_isrc': audd_isrc or (verificada or {}).get('isrc'),
         'cupo_de_limpiar': cupo_de_limpiar,
+        'identificado_por': identificado_por, 'album': album,
     }
 
 
@@ -2169,11 +2102,6 @@ def find_drop_timestamp(y, sr, segments: dict) -> float:
     
     duration = segments['sections'][-1]['end'] if segments['sections'] else 180
     return duration / 3
-
-def get_acousticbrainz_genre(fingerprint=None, artist=None, title=None):
-    """AcousticBrainz cerró en 2022. Stub que retorna None para no romper llamadas."""
-    return None
-
 
 # ==================== PREVIEW SNIPPET ====================
 
@@ -2327,12 +2255,16 @@ def generate_preview_snippet(
     Returns:
         Ruta al snippet generado, o None si falla
     """
-    output_path = os.path.join(PREVIEWS_DIR, f"{fingerprint}.mp3")
+    definitivo = os.path.join(PREVIEWS_DIR, f"{fingerprint}.mp3")
     
     # Si ya existe, no regenerar
-    if os.path.exists(output_path):
+    if os.path.exists(definitivo):
         logger.info(f"  [Preview] Ya existe snippet para {fingerprint[:8]}...")
-        return output_path
+        return definitivo
+    # A un temporal, y renombrar al final: quien lo pida mientras ffmpeg
+    # escribe no se lleva medio preview, y uno cortado (un deploy a mitad) no
+    # se queda para siempre con el «ya existe».
+    output_path = f"{definitivo}.{uuid.uuid4().hex[:8]}.tmp"
     
     # Calcular punto de inicio: 2s antes del drop para capturar buildup
     start = max(0, drop_timestamp - 2.0)
@@ -2368,6 +2300,7 @@ def generate_preview_snippet(
             '-ab', '64k',         # 64kbps
             '-ar', '22050',       # Sample rate bajo (suficiente para preview)
             '-af', 'afade=t=in:st=0:d=0.3,afade=t=out:st=5.5:d=0.5',  # Fade in/out
+            '-f', 'mp3',
             output_path
         ]
         
@@ -2382,7 +2315,8 @@ def generate_preview_snippet(
             if size > 1000:  # Mínimo 1KB
                 print(f"  [Preview] Snippet generado: {fingerprint[:8]}... "
                       f"({size//1024}KB, start={start:.1f}s)")
-                return output_path
+                os.replace(output_path, definitivo)
+                return definitivo
             else:
                 logger.info(f"  [Preview] Snippet demasiado pequeño ({size}B), eliminando")
                 os.unlink(output_path)
@@ -2463,6 +2397,24 @@ def robust_audio_load(file_path: str, sr: int = 44100, mono: bool = True):
                     pass
 
 
+def duracion_del_audio(file_path: str) -> float:
+    """Los segundos del fichero, SIN cargarlo; 0 si no se puede saber."""
+    try:
+        with silence_native_stderr():
+            return librosa.get_duration(path=file_path)
+    except Exception:
+        # soundfile no soporta mp3 nativo en algunos entornos; ffprobe fallback
+        try:
+            proc = subprocess.run(
+                ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                 '-of', 'csv=p=0', file_path],
+                capture_output=True, text=True, timeout=30
+            )
+            return float(proc.stdout.strip() or '0')
+        except Exception:
+            return 0.0
+
+
 def analyze_audio(file_path: str, fingerprint: str = None, force_audd: bool = False,
                   original_filename: Optional[str] = None,
                   device_id: Optional[str] = None,
@@ -2479,21 +2431,7 @@ def analyze_audio(file_path: str, fingerprint: str = None, force_audd: bool = Fa
             "Posible cleanup race del tmp_path."
         )
 
-    #  Obtener duracin SIN cargar audio completo
-    try:
-        with silence_native_stderr():
-            duration = librosa.get_duration(path=file_path)
-    except Exception:
-        # soundfile no soporta mp3 nativo en algunos entornos; ffprobe fallback
-        try:
-            proc = subprocess.run(
-                ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-                 '-of', 'csv=p=0', file_path],
-                capture_output=True, text=True, timeout=30
-            )
-            duration = float(proc.stdout.strip() or '0')
-        except Exception:
-            duration = 0.0
+    duration = duracion_del_audio(file_path)
 
     #  Si el track es largo (>4 min), usar anlisis por chunks
     if CHUNKED_ANALYZER_ENABLED and duration > CHUNK_ANALYSIS_THRESHOLD:
@@ -3085,7 +3023,11 @@ async def analyze_track(
 ):
     result = await _analizar(request, file, force, force_audd)
     if isinstance(result, AnalysisResult):
-        await run_in_threadpool(_mejorar_con_la_comunidad, result)
+        # Un fallo se contesta como tal (BPM 0): con el BPM y la tonalidad del
+        # grupo dentro parecía un análisis bueno, y la app cambiaba el que
+        # tenía por uno sin rejilla ni estructura.
+        if not result.fallo:
+            await run_in_threadpool(_mejorar_con_la_comunidad, result)
         # Quien sube un tema ya analizado también lo tiene: cuenta como un DJ
         # más en la popularidad (ver `registrar_analista`). En el motor local
         # no: su BD no es la de la comunidad, y lo suyo llega a Render por
@@ -3322,755 +3264,458 @@ def _aplicar_el_consenso(result, consensus: dict) -> None:
             result.energy_dj = int(energia)
 
 
+class _Subida(NamedTuple):
+    """Lo que hace falta de la petición de /analyze fuera del event loop."""
+    nombre: str
+    aparato: Optional[str]
+    plataforma: Optional[str]
+    force_audd: bool
+
+
 async def _analizar(request: Request, file: UploadFile, force: bool,
                     force_audd: bool):
-    """El cuerpo de /analyze. Tiene cinco salidas (acierto por nombre, por
-    huella, fallback a Render, análisis nuevo y el de emergencia), y por eso
-    lo común a todas va en `analyze_track`, que lo envuelve.
+    """El cuerpo de /analyze: recibir el fichero, mirar si ese audio ya está
+    analizado, analizarlo y guardarlo. Lo común a todas las salidas va en
+    `analyze_track`, que lo envuelve.
 
     EL EVENT LOOP NO SE TOCA. Render corre UN proceso de uvicorn (`Procfile`),
     así que lo que bloquea aquí bloquea a todos: el sync, la comunidad y
-    Escuchar esperan detrás. Hasta la auditoría del 2026-10-02 solo el DSP iba
-    al threadpool; el MD5 del fichero (hasta 100 MB), `fpcalc` sobre el audio
-    entero (`_attach_acoustic`), el preview con ffmpeg y la consulta a Render
-    del motor local corrían aquí mismo, segundos por análisis y también en los
-    aciertos de caché que curan la huella. Todo lo que lee el fichero, lanza
-    un subproceso o sale a la red va por `run_in_threadpool`; lo vigila
-    `test_analyze_no_bloquea_el_worker.py`."""
-    # force_audd implica force=true: el usuario pidio explicitamente AudD y el
-    # registro cacheado debe sobreescribirse con el resultado nuevo.
-    if force_audd:
-        force = True
+    Escuchar esperan detrás. Aquí solo se ESPERA; lo que lee el fichero, lanza
+    un subproceso, sale a la red o toca la base (que puede tener el cerrojo
+    cogido) va en las funciones de abajo, cada una en un hilo. Lo vigilan
+    `test_analyze_no_bloquea_el_worker.py` y
+    `test_nada_para_el_event_loop.py`."""
     # Rate limiting — /analyze es CPU-bound (librosa) y acepta hasta 100MB,
     # por lo que es un vector de DoS trivial sin limite. Ver AUDIT 2026-04-20 B-H2.
     check_rate_limit(get_client_ip(request))
-
-    # Obtener path original del cliente (para generacion de previews).
-    # Validar para mitigar path traversal: solo aceptamos rutas absolutas
-    # normalizadas; si el cliente envia algo raro lo descartamos silenciosamente.
-    # Ver AUDIT 2026-04-20 B-H3.
-    # En Render se IGNORA (desde el 2026-11-12, auditoría L4): la app ya no la
-    # manda allí, y quien la mandase estaría eligiendo una ruta del SERVIDOR
-    # para pasarla por ffmpeg en el cache-hit sin preview.
-    raw_original_path = request.headers.get("X-Original-Path", "")
-    if os.getenv('RENDER') or os.getenv('RAILWAY_ENVIRONMENT'):
-        raw_original_path = ""
-    original_path = ""
-    if raw_original_path:
-        try:
-            normalized = os.path.abspath(raw_original_path)
-            # Solo usar la ruta si apunta a un fichero existente y legible.
-            # La unica razon para aceptarla es que el engine local la use para
-            # generar previews desde el mismo PC donde corren backend + app.
-            if os.path.isfile(normalized) and os.access(normalized, os.R_OK):
-                original_path = normalized
-        except (OSError, ValueError):
-            original_path = ""
-
     tmp_path = await _recibir_audio(file)
-
-    # ── SEC-01: el nombre de fichero NO es identidad ──────────────────────
-    #
-    # La tabla `tracks` de Render es COMPARTIDA por todos los usuarios, y este
-    # bloque casaba por `filename` a secas. Con nombres universales en
-    # bibliotecas DJ —`01.mp3`, `track01.mp3`, `Untitled.mp3`, `01 - Intro.mp3`—
-    # eso significaba:
-    #
-    #   A tiene en la BD colectiva '01 - Intro.mp3' -> DJ ALPHA / 128 BPM
-    #   B sube OTRO audio llamado '01 - Intro.mp3'  -> recibia los datos de A
-    #   B reanaliza con force=true                   -> BORRABA el track de A
-    #
-    # Corrupcion silenciosa de datos ajenos, y ademas contradecia de raiz la
-    # promesa "agrupamos por sonido": el camino mas corto del codigo agrupaba
-    # por nombre. La huella se calculaba DOCE LINEAS mas abajo, o sea que la
-    # identidad real estaba disponible y no se usaba.
-    #
-    # Ahora se calcula ANTES y manda ella. El fichero ya esta en tmp_path (el
-    # upload streaming termino arriba), asi que no cuesta una lectura extra
-    # respecto al flujo anterior — solo se adelanta.
+    subida = _Subida(
+        nombre=file.filename, aparato=request.headers.get('X-Device-Id'),
+        # Plataforma del cliente. Otro eje que engine_source: movil y la build
+        # del Mac App Store van los DOS a Render, asi que ese campo no los
+        # separa — y son justo los dos sitios donde la huella acustica no se
+        # puede generar en el aparato.
+        plataforma=client_platform(request), force_audd=force_audd)
     try:
-        # En el threadpool, como todo lo que lee el fichero o lanza un
-        # subproceso: ver «EL EVENT LOOP NO SE TOCA» en `_analizar`.
-        fingerprint = await run_in_threadpool(calculate_fingerprint, tmp_path)
-    except (OSError, IOError) as e:
+        try:
+            fingerprint = await run_in_threadpool(calculate_fingerprint, tmp_path)
+        except OSError as e:
+            logger.error(f"[Analyze] No se pudo leer el fichero subido: {e}")
+            raise HTTPException(400, "No se pudo leer el archivo subido")
+        try:
+            # `force_audd` implica `force`: el usuario pidio explicitamente
+            # AudD y lo guardado se sustituye por el resultado nuevo.
+            if not (force or force_audd):
+                ya = await run_in_threadpool(
+                    _lo_ya_analizado, subida, fingerprint, tmp_path)
+                if ya is not None:
+                    return ya
+            # El DSP, acotado por el semaforo para no disparar la RAM (ver
+            # "CONCURRENCIA DE ANALISIS"). Quien espera su turno no ocupa un
+            # hilo: con todos los hilos esperando no se atenderia a nadie.
+            async with _get_analysis_semaphore():
+                result = await run_in_threadpool(
+                    analyze_audio,
+                    tmp_path,
+                    fingerprint,
+                    force_audd=force_audd,
+                    original_filename=subida.nombre,
+                    # Para el gasto de AudD por aparato y los cupos por cuenta
+                    # (`audd_call_log`, `_cupo_de_limpiar`).
+                    device_id=subida.aparato,
+                )
+            return await run_in_threadpool(
+                _guardar_el_analisis, subida, fingerprint, tmp_path, result)
+        except Exception as e:  # noqa: BLE001 - se responde con lo que haya
+            return await run_in_threadpool(
+                _analisis_fallido, subida, fingerprint, e, tmp_path)
+    finally:
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
-        logger.error(f"[Analyze] No se pudo leer el fichero subido: {e}")
-        raise HTTPException(400, "No se pudo leer el archivo subido")
 
-    if force:
-        # Borrar SOLO la fila cuyo audio coincide, nunca "la que se llame
-        # igual". Si nadie tiene este audio no hay nada que borrar; antes se
-        # ejecutaba `DELETE FROM tracks WHERE filename = ?` sin filtro de
-        # propietario y se llevaba por delante el track de otro usuario.
-        _mismo_audio = db.get_track_by_fingerprint(fingerprint)
-        if _mismo_audio and _mismo_audio.get('id'):
-            db.delete_track(_mismo_audio['id'])
-    else:
-        # Verificar si ya existe en BD por filename
-        existing = db.get_track_by_filename(file.filename)
-        # ...pero solo vale si es EL MISMO AUDIO. Un nombre que coincide con
-        # huella distinta es otro track de otra persona: se ignora el cache-hit
-        # y se analiza de verdad. Las filas legacy sin huella tampoco valen: no
-        # se pueden verificar, y ante la duda es preferible reanalizar a servir
-        # el analisis de un desconocido.
-        if existing:
-            _fp_guardada = (db._row_to_dict(existing) or {}).get('fingerprint')
-            if _fp_guardada != fingerprint:
-                logger.info(
-                    f"[Cache] '{file.filename}' existe en la BD colectiva pero con "
-                    f"OTRO audio (huella distinta). Se ignora el cache y se analiza."
-                )
-                existing = None
-            # ...y de la version de analisis de AHORA, como el camino por
-            # huella. Sin esto, subir ANALYSIS_VERSION no rehacia el caso mas
-            # comun —reimportar el mismo fichero con el mismo nombre—: el
-            # pre-check decia «no analizado» (ese si mira la version), el
-            # cliente subia el fichero entero y este atajo le devolvia el
-            # analisis viejo.
-            elif not _is_analysis_current(db._row_to_dict(existing) or {}):
-                logger.info(
-                    f"[Cache] '{file.filename}' tiene un analisis de otra version; "
-                    f"se analiza otra vez."
-                )
-                existing = None
-            # ...y un analisis FALLIDO que se puede reintentar (no era del
-            # fichero) no se devuelve: hasta el 2026-10-14 un fallback era
-            # para siempre. Ver `analisis_fallido`.
-            elif analisis_fallido.se_reintenta(db._row_to_dict(existing) or {}):
-                logger.info(
-                    f"[Cache] '{file.filename}' fue un analisis fallido; "
-                    f"se intenta otra vez."
-                )
-                existing = None
-        if existing:
-            analysis_json = json.loads(existing[11]) if len(existing) > 11 and existing[11] else {}
 
-            # Defensa contra cache corrupto: si el row de BD tiene un
-            # analysis_json vacio o le faltan campos minimos
-            # (visto en produccion 2026-05-20: tracks con
-            # analysis_json='{"id": "...", "analysis_json": "{}"}' que al
-            # parsear daban un dict sin bpm/key/duration y AnalysisResult
-            # petaba con ValidationError de 19 campos missing). En este
-            # caso ignoramos el cache-hit y caemos al flujo de re-analisis
-            # normal — sin tirar 500 al user.
-            if not _is_cached_analysis_valid(analysis_json):
-                logger.warning(
-                    f"[Cache] Track '{file.filename}' tiene analysis_json corrupto "
-                    f"(keys={list(analysis_json.keys())[:5]}). Ignorando cache y re-analizando."
-                )
-            else:
-                # Si no tiene preview, intentar generarlo ahora
-                fp = analysis_json.get('fingerprint') or (existing[13] if len(existing) > 13 else None)
-                if fp:
-                    preview_file = os.path.join(PREVIEWS_DIR, f"{fp}.mp3")
-                    if not os.path.exists(preview_file) and original_path and os.path.exists(original_path):
-                        logger.debug(f"[Preview] Cache hit pero sin snippet, generando para {fp[:8]}...")
-                        try:
-                            regen_path = await run_in_threadpool(
-                                generate_preview_snippet,
-                                file_path=original_path,
-                                fingerprint=fp,
-                                drop_timestamp=analysis_json.get('drop_timestamp', 30.0),
-                                duration=analysis_json.get('duration', 180.0),
-                            )
-                            if regen_path:
-                                _push_preview_async(fp, regen_path)
-                        except (FileNotFoundError, IOError, OSError) as e:
-                            logger.error(f"[Preview] Error generando desde cache: {e}")
+def _lo_ya_analizado(subida: _Subida, fingerprint: str,
+                     tmp_path: str) -> Optional[AnalysisResult]:
+    """El análisis guardado de ESTE audio, o None si hay que hacerlo.
 
-                    # Asegurar que el original_path se guarda para futuras peticiones
-                    if original_path and not analysis_json.get('original_file_path'):
-                        analysis_json['original_file_path'] = original_path
-                        existing_dict = db._row_to_dict(existing) or {}
-                        existing_dict['analysis_json'] = json.dumps(analysis_json)
-                        # Re-save no es trivial, pero al menos guardamos el path
-                # Curar la huella acustica si le falta, igual que hace el
-                # cache-hit por fingerprint doce lineas mas abajo.
-                #
-                # Sin esto la cura no llegaba al caso MAS comun. Este atajo
-                # exige nombre igual Y huella igual, o sea el MISMO fichero
-                # subido otra vez — que es lo que hace todo el mundo al
-                # reimportar su carpeta— y devuelve ANTES de que el camino por
-                # huella pueda mirar el chromaprint. La fila legada solo se
-                # curaba si el fichero habia cambiado de nombre por el camino.
-                #
-                # El audio esta aqui, en `tmp_path`, y se borra en la linea de
-                # abajo: es la ultima oportunidad. Best-effort y sin coste
-                # extra — ni subida (ya esta hecha) ni AudD ni reanalisis.
-                _fila = db._row_to_dict(existing) or {}
-                if not _fila.get('chromaprint'):
-                    def _curar_fila():
-                        _attach_acoustic(_fila, tmp_path)
-                        if _fila.get('chromaprint'):
-                            db.backfill_track_fingerprint(
-                                fingerprint,
-                                _fila['chromaprint'],
-                                _fila.get('acoustic_id'),
-                            )
-                    await run_in_threadpool(_curar_fila)
+    Por HUELLA, nunca por nombre de fichero (SEC-01): la tabla es la de todos
+    los usuarios, y con nombres como «01 - Intro.mp3» un DJ recibía el análisis
+    de otro (y al reanalizar se lo borraba). Hasta el 2026-12-27 había además
+    un atajo por nombre + huella que hacía lo mismo que este con otras reglas.
 
-                # Limpiar el tmp_path creado durante el upload streaming: este
-                # cache-hit no necesita el archivo subido. (No reventamos si ya
-                # no existe — race improbable con otro handler.)
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-                return AnalysisResult(**analysis_json)
+    Vale si es de la versión de análisis de AHORA —sin mirarlo, subir
+    `ANALYSIS_VERSION` no rehacía el caso más común, reimportar el mismo
+    fichero— y no es un fallo que se pueda reintentar (`analisis_fallido`). El
+    motor local, si no lo tiene, se lo pide a Render antes de poner a librosa."""
+    fila = db.get_track_by_fingerprint(fingerprint)
+    if fila and analisis_fallido.se_reintenta(fila):
+        logger.info(f"[Cache] {fingerprint[:8]}... fue un analisis fallido; "
+                    f"se intenta otra vez.")
+        fila = None
+    if not fila or not _is_analysis_current(fila):
+        return (_lo_que_tiene_render(subida, fingerprint, tmp_path, fila)
+                if IS_LOCAL_ENGINE else None)
 
-    # tmp_path ya fue creado arriba por el upload streaming. Seguimos.
+    # Defensa contra una fila rota (produccion, 2026-05-20: `analysis_json` a
+    # '{}' o con otro dentro, y un 500 por `ValidationError`): el audio esta
+    # aqui, asi que se analiza de verdad y la fila queda curada.
     try:
-        import warnings
-        warnings.filterwarnings('ignore')
+        guardado = json.loads(fila.get('analysis_json') or '{}')
+        if not _is_cached_analysis_valid(guardado):
+            raise ValueError(f"campos: {list(guardado)[:5]}")
+        result = AnalysisResult(**{**guardado, 'fingerprint': fingerprint})
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[Cache] {fingerprint[:8]}... tiene un analysis_json "
+                       f"que no vale ({e}): se analiza otra vez.")
+        return None
 
-        # `fingerprint` ya se calculo arriba, antes del cache por filename
-        # (SEC-01). Antes se computaba aqui, DESPUES de que el atajo por nombre
-        # hubiera podido devolver el analisis de otro usuario.
+    logger.info(f"[Dedup] {fingerprint[:8]}... ya analizado "
+                f"({fila.get('artist')} - {fila.get('title')}); recibido: "
+                f"{subida.nombre!r}")
+    # Curar lo que le falte. Este es el unico momento en que el audio de un
+    # track LEGADO vuelve a estar a mano (la fila se analizo antes de que
+    # `_attach_acoustic` existiera), y el temporal se borra al salir. Sin esto
+    # daba cache-hit una y otra vez y se quedaba fuera de la memoria colectiva
+    # para siempre. No cuesta ni una subida ni AudD. Y nunca rompe la respuesta.
+    try:
+        if not fila.get('chromaprint'):
+            _attach_acoustic(fila, tmp_path)
+            if fila.get('chromaprint'):
+                # Solo lo que falta: reescribir la fila entera, leida antes de
+                # los segundos de fpcalc, desharia lo que otro haya guardado.
+                db.backfill_track_fingerprint(
+                    fingerprint, fila['chromaprint'], fila.get('acoustic_id'))
+        _preview_si_falta(result, fingerprint, tmp_path)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[Cache] curar {fingerprint[:8]}... fallo: {e}")
+    return result
 
-        # NUEVO: Buscar por fingerprint si no se encontro por filename
-        # Esto recupera datos de AudD guardados previamente
-        if not force:
-            existing_by_fp = db.get_track_by_fingerprint(fingerprint)
-            # Un fallo que se puede reintentar no es un acierto de cache
-            # (`analisis_fallido`): se analiza otra vez.
-            if existing_by_fp and analisis_fallido.se_reintenta(existing_by_fp):
-                logger.info(
-                    f"[Cache] {fingerprint[:8]}... fue un analisis fallido; "
-                    f"se intenta otra vez."
-                )
-                existing_by_fp = None
-            if existing_by_fp and _is_analysis_current(existing_by_fp):
-                # Log dedup multi-dispositivo: si un track sube desde móvil
-                # con nombre distinto al que tenía en PC, este log permite
-                # verificar que NO se reanaliza.
-                print(
-                    f"[Dedup] Match por fingerprint {fingerprint[:8]}... — "
-                    f"{existing_by_fp.get('artist')} - {existing_by_fp.get('title')} "
-                    f"(filename original en BD: {existing_by_fp.get('filename')!r}, "
-                    f"recibido: {file.filename!r}); reutilizando análisis sin reprocesar."
-                )
-                
-                # Actualizar el filename en la BD para futuras busquedas
-                existing_by_fp['filename'] = file.filename
-                # Y de paso, curar la huella acustica si le falta.
-                #
-                # Este es el unico momento en que el audio de un track LEGADO
-                # vuelve a estar a mano: la fila se analizo antes de que
-                # `_attach_acoustic` existiera, pero el fichero esta aqui, en
-                # `tmp_path`, y se va a borrar en cuanto retornemos. Sin esto,
-                # una fila sin huella no se cura JAMAS por esta via — da
-                # cache-hit una y otra vez, cada vez que alguien sube ese mismo
-                # fichero, y se queda fuera de la memoria colectiva para
-                # siempre.
-                #
-                # No cuesta ni una subida ni una llamada a AudD: el fichero ya
-                # esta en disco. Y es best-effort, como en el camino normal: si
-                # fpcalc falla, se guarda igual.
-                def _curar_y_guardar():
-                    if not existing_by_fp.get('chromaprint'):
-                        _attach_acoustic(existing_by_fp, tmp_path)
-                    db.save_track(existing_by_fp)
-                await run_in_threadpool(_curar_y_guardar)
-                
-                # Intentar construir respuesta desde analysis_json
-                if existing_by_fp.get('analysis_json'):
-                    try:
-                        analysis_data = json.loads(existing_by_fp['analysis_json'])
-                        # Limpiar archivo temporal antes de retornar
-                        if os.path.exists(tmp_path):
-                            os.unlink(tmp_path)
-                        return AnalysisResult(**analysis_data)
-                    except Exception as e:
-                        logger.error(f"[Cache] Error parseando analysis_json: {e}")
-                
-                # Si no hay analysis_json valido, construir desde los campos
-                try:
-                    result = AnalysisResult(
-                        title=existing_by_fp.get('title'),
-                        artist=existing_by_fp.get('artist'),
-                        album=existing_by_fp.get('album'),
-                        label=existing_by_fp.get('label'),
-                        year=existing_by_fp.get('year'),
-                        duration=existing_by_fp.get('duration') or 0,
-                        bpm=existing_by_fp.get('bpm') or 0,
-                        bpm_confidence=0.8,
-                        bpm_source=existing_by_fp.get('bpm_source') or 'cached',
-                        key=existing_by_fp.get('key'),
-                        camelot=existing_by_fp.get('camelot'),
-                        key_confidence=0.8,
-                        key_source=existing_by_fp.get('key_source') or 'cached',
-                        energy_raw=0,
-                        energy_normalized=0,
-                        energy_dj=existing_by_fp.get('energy_dj') or 5,
-                        genre=existing_by_fp.get('genre') or 'Unknown',
-                        genre_source=existing_by_fp.get('genre_source') or 'cached',
-                        track_type=existing_by_fp.get('track_type') or 'peak',
-                        artwork_url=existing_by_fp.get('artwork_url'),
-                        artwork_embedded=existing_by_fp.get('artwork_embedded') or False,
-                        has_intro=False,
-                        has_buildup=False,
-                        has_drop=False,
-                        has_breakdown=False,
-                        has_outro=False,
-                        structure_sections=[],
-                        has_vocals=False,
-                        has_heavy_bass=False,
-                        has_pads=False,
-                        groove_score=0,
-                        swing_factor=0,
-                        percussion_density=0,
-                        mix_energy_start=0,
-                        mix_energy_end=0,
-                        drop_timestamp=0,
-                        cue_points=existing_by_fp.get('cue_points') or [],
-                        first_beat=existing_by_fp.get('first_beat') or 0,
-                        beat_interval=existing_by_fp.get('beat_interval') or 0,
-                    )
-                    # Limpiar archivo temporal antes de retornar
-                    if os.path.exists(tmp_path):
-                        os.unlink(tmp_path)
-                    result.fingerprint = fingerprint
-                    return result
-                except Exception as e:
-                    logger.error(f"[Cache] Error construyendo resultado desde cache: {e}")
-                    # Continuar con analisis normal si falla
-            elif IS_LOCAL_ENGINE:
-                # Fallback Render: el motor local NO tiene el fingerprint
-                # en su BD local. Antes de meter librosa a trabajar (segundos
-                # de CPU por track), preguntamos a Render si ya existe. El
-                # endpoint /analysis/by-fingerprint solo hace SELECT en BD,
-                # cero CPU. Acelera reanalisis post-wipe / Mac nuevo / HDD
-                # nuevo donde Render ya tiene los analisis de otros equipos
-                # del mismo usuario.
-                render_cached = await run_in_threadpool(
-                    _fetch_render_cache, fingerprint)
-                if render_cached:
-                    logger.info(
-                        f"[Render fallback] Hit {fingerprint[:8]}... — "
-                        f"{render_cached.get('artist', '?')} - "
-                        f"{render_cached.get('title', '?')} "
-                        f"(source={render_cached.get('bpm_source', '?')})"
-                    )
-                    # Guardar local con el filename actual (para futuras
-                    # busquedas por filename) y devolver sin invocar librosa.
-                    # No sobreescribir un analisis local si el de Render es
-                    # de fuente peor (ranking "mejor gana", item 8).
-                    try:
-                        if not should_overwrite_analysis(existing_by_fp, render_cached):
-                            logger.info(
-                                f"[Render fallback] local existente es mejor, "
-                                f"no se machaca con Render"
-                            )
-                        else:
-                            to_save = dict(render_cached)
-                            to_save['filename'] = file.filename
-                            to_save['fingerprint'] = fingerprint
-                            to_save['id'] = fingerprint
-                            if 'analysis_json' not in to_save:
-                                to_save['analysis_json'] = json.dumps(render_cached)
-                            # Render manda su analisis, pero no el chromaprint
-                            # (es un blob que no viaja en la respuesta). El
-                            # audio sigue en `tmp_path`, asi que la huella se
-                            # saca aqui en vez de nacer sin ella.
-                            def _curar_y_guardar_lo_de_render():
-                                if not to_save.get('chromaprint'):
-                                    _attach_acoustic(to_save, tmp_path)
-                                db.save_track(to_save)
-                            await run_in_threadpool(
-                                _curar_y_guardar_lo_de_render)
-                    except Exception as e:
-                        logger.warning(f"[Render fallback] save_track fallo: {e}")
-                    if os.path.exists(tmp_path):
-                        try:
-                            os.unlink(tmp_path)
-                        except OSError:
-                            pass
-                    try:
-                        return AnalysisResult(**render_cached)
-                    except Exception as e:
-                        logger.warning(
-                            f"[Render fallback] No se pudo construir "
-                            f"AnalysisResult, cayendo a librosa: {e}"
-                        )
 
-        consensus = db.get_all_consensus(fingerprint)
+def _preview_si_falta(result: AnalysisResult, fingerprint: str,
+                      tmp_path: str) -> None:
+    """El preview de 6 s, si no está. Si somos el motor local, va también a
+    Render, para que los otros aparatos puedan oirlo al instante."""
+    if not os.path.exists(os.path.join(PREVIEWS_DIR, f"{fingerprint}.mp3")):
+        ruta = generate_preview_snippet(
+            file_path=tmp_path, fingerprint=fingerprint,
+            drop_timestamp=result.drop_timestamp or 30.0,
+            duration=result.duration or 180.0)
+        if not ruta:
+            return
+        _push_preview_async(fingerprint, ruta)
+    result.preview_url = f"{BASE_URL}/preview/{fingerprint}"
 
-        # Defensa contra "tmp_path desaparecio entre creacion y analisis".
-        # Falla rapido y con mensaje claro si pasa, en vez de irse al
-        # exception handler de abajo con un LibsndfileError opaco.
-        if not os.path.exists(tmp_path):
-            logger.error(f"tmp_path {tmp_path} desaparecio antes de analyze_audio")
-            raise HTTPException(500, "Archivo temporal desaparecio antes del analisis")
 
-        # Offload del analisis CPU-bound a un threadpool para NO bloquear el
-        # event loop del unico worker (acotado por _analysis_semaphore para no
-        # disparar la RAM). Asi /admin/stats y demas peticiones ligeras siguen
-        # respondiendo mientras se analiza. Ver "CONCURRENCIA DE ANALISIS".
-        async with _get_analysis_semaphore():
-            result = await run_in_threadpool(
-                analyze_audio,
-                tmp_path,
-                fingerprint,
-                force_audd=force_audd,
-                original_filename=file.filename,
-                # Groundwork paywall: se registra en audd_call_log para acumular
-                # gasto per-device (el cap sigue global hoy). Ver
-                # count_audd_calls_today(device_id) en database.py.
-                device_id=request.headers.get('X-Device-Id'),
-            )
+def _lo_que_tiene_render(subida: _Subida, fingerprint: str, tmp_path: str,
+                         mia: Optional[dict]) -> Optional[AnalysisResult]:
+    """[Motor local] El análisis que Render ya tiene de este audio, guardado
+    aquí. Es una lectura barata allí y ahorra segundos de CPU por tema en un
+    ordenador nuevo o recién formateado."""
+    suyo = _fetch_render_cache(fingerprint)
+    if not suyo:
+        return None
+    logger.info(f"[Render fallback] Hit {fingerprint[:8]}... — "
+                f"{suyo.get('artist', '?')} - {suyo.get('title', '?')} "
+                f"(source={suyo.get('bpm_source', '?')})")
+    try:
+        # No sobreescribir un analisis local si el de Render es de fuente peor
+        # (ranking "mejor gana", item 8).
+        if should_overwrite_analysis(mia, suyo):
+            fila = {**suyo, 'filename': subida.nombre,
+                    'fingerprint': fingerprint, 'id': fingerprint}
+            fila.setdefault('analysis_json', json.dumps(suyo))
+            # Render manda su analisis, pero no el chromaprint (es un blob que
+            # no viaja en la respuesta): se saca aqui, con el audio delante.
+            if not fila.get('chromaprint'):
+                _attach_acoustic(fila, tmp_path)
+            db.save_track(fila)
+        else:
+            logger.info("[Render fallback] local existente es mejor, no se "
+                        "machaca con Render")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[Render fallback] save_track fallo: {e}")
+    try:
+        return AnalysisResult(**suyo)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[Render fallback] No se pudo construir "
+                       f"AnalysisResult, cayendo a librosa: {e}")
+        return None
 
-        # Señal honesta de cap para la UI de "Limpiar con AudD" (force_audd):
-        # si tras forzar AudD el track SIGUE sin metadata utilizable Y el cap
-        # diario GLOBAL ya está agotado, AudD no se ejecutó por presupuesto
-        # (force ya salta cooldown y garbage-check, así que el cap es lo único
-        # que pudo bloquearlo). La UI lo usa para un mensaje honesto ("límite
-        # diario alcanzado, inténtalo mañana") en lugar de "no identificado".
-        #
-        # El cupo POR CUENTA (`_cupo_de_limpiar`, desde el 2026-12-07) ya lo
-        # puso el análisis (`audd_skipped_reason`, `cupo_de_limpiar`): AudD
-        # no miró el tema, tenga el nombre que tenga. Aquí queda el TECHO
-        # total de «Limpiar» en Render (`LIMPIAR_AUDD_TOTAL_DIA`).
-        if force_audd and AUDD_AUTO_ENABLED and hay_audd(AUDD_API_TOKEN):
+
+def _por_que_no_corrio_audd(result: AnalysisResult, subida: _Subida,
+                            fingerprint: str) -> None:
+    """Señal honesta de cap para la UI de «Limpiar» (`force_audd`): si tras
+    forzar AudD el track SIGUE sin metadata utilizable y el cupo está agotado,
+    AudD no se ejecutó por presupuesto (force ya salta cooldown y garbage-check,
+    así que el cap es lo único que pudo bloquearlo). La UI lo usa para un
+    mensaje honesto («límite diario alcanzado, inténtalo mañana») en lugar de
+    «no identificado».
+
+    El cupo POR CUENTA (`_cupo_de_limpiar`) ya lo puso el análisis
+    (`audd_skipped_reason`, `cupo_de_limpiar`): AudD no miró el tema, tenga el
+    nombre que tenga. Aquí queda el TECHO total de «Limpiar» en Render
+    (`LIMPIAR_AUDD_TOTAL_DIA`)."""
+    from audd_helper import (cupo_de_render_lleno, is_garbage_metadata,
+                             should_trigger_audd)
+    if IS_LOCAL_ENGINE and not AUDD_API_TOKEN and cupo_de_render_lleno():
+        # El motor sin token: el cupo es el que pone Render, y con él lleno
+        # AudD no ha mirado el tema, tenga el nombre que tenga. Sin esto, uno
+        # con nombre limpio salía como «ya estaba bien» y el cliente lo
+        # silenciaba para siempre.
+        result.audd_skipped_reason = 'daily cap reached (Render)'
+        result.audd_daily_cap_reached = True
+        return
+    # Con el cupo de la cuenta lleno ya lo dice el análisis. Y si el track SI
+    # acabo identificado, AudD hizo su trabajo y no hay nada que excusar: sin
+    # mirarlo, uno recien identificado por la llamada que agoto el cap se
+    # reportaria como «no corrio».
+    if (result.audd_skipped_reason
+            or not is_garbage_metadata(result.artist, result.title)):
+        return
+    corrio, motivo = should_trigger_audd(
+        result.artist, result.title, result.duration or 0, fingerprint, db,
+        min_duration=AUDD_MIN_DURATION, max_duration=AUDD_MAX_DURATION,
+        daily_cap=LIMPIAR_AUDD_TOTAL_DIA, cooldown_days=AUDD_COOLDOWN_DAYS,
+        force=True)
+    if not corrio:
+        result.audd_skipped_reason = motivo
+        # Se mantiene el booleano de antes: hay clientes en la calle que solo
+        # saben leer este campo.
+        if motivo.startswith('daily cap'):
+            result.audd_daily_cap_reached = True
+        logger.info("[AudD-force] no corrio para %s: %s",
+                    (subida.nombre or '?')[:60], motivo)
+
+
+def _guardar_el_analisis(subida: _Subida, fingerprint: str, tmp_path: str,
+                         result: AnalysisResult) -> AnalysisResult:
+    """Lo que va detrás del DSP: el nombre que falte, el consenso de la
+    comunidad, la huella acústica, la fila, la popularidad y el preview."""
+    if subida.force_audd and AUDD_AUTO_ENABLED and hay_audd(AUDD_API_TOKEN):
+        try:
+            _por_que_no_corrio_audd(result, subida, fingerprint)
+        except Exception as e:  # noqa: BLE001 - es solo el motivo
+            logger.warning(f"[AudD-force] no se pudo decir por que: {e}")
+
+    # El nombre del fichero, si falta metadata.
+    if not result.artist or not result.title:
+        parsed = parse_filename(subida.nombre)
+        result.artist = result.artist or parsed['artist'] or result.artist
+        result.title = result.title or parsed['title']
+
+    consensus = db.get_all_consensus(fingerprint)
+    # PRIORIDAD DEL GENERO: consenso de tres cuentas > Discogs / MusicBrainz >
+    # la etiqueta > el analisis (`_identidad_y_genero` ya puso el suyo).
+    # Un cambio hecho a mano llega a los demás con TRES cuentas, nunca con
+    # menos (decisión owner 2026-09-26: «un DJ puede estar equivocado, pero
+    # tres no»). Hasta ese día dos votos de género se aplicaban como
+    # `suggestion_2`, que gana al análisis y a Discogs.
+    genero = consensus.get('genre')
+    if genero and genero[1] >= MIN_CUENTAS_CAMBIO_MANUAL:
+        result.genre = genero[0]
+        result.genre_source = f"consensus_{genero[1]}"
+    _aplicar_el_consenso(result, consensus)
+
+    # Un reanálisis sustituye la fila AQUÍ, con lo nuevo ya hecho. Hasta el
+    # 2026-12-27 se borraba ANTES de analizar: si el análisis fallaba, un tema
+    # que tenían todos se quedaba sin BPM ni tonalidad en la memoria colectiva.
+    vieja = db.get_track_by_fingerprint(fingerprint) or {}
+    # Lo que se supo de la grabación una vez (AudD, Shazam) sigue valiendo: es
+    # el mismo audio.
+    result.isrc = result.isrc or vieja.get('isrc')
+
+    # engine_source distingue render vs local_engine para que el panel admin
+    # pueda comparar latencias y cobertura por motor. Se marca aqui porque es la
+    # unica via de creacion de tracks "analizados" (los del fallback son
+    # pendientes y no representan analisis reales).
+    track_data = result.model_dump()
+    track_data['id'] = fingerprint
+    track_data['filename'] = subida.nombre
+    track_data['fingerprint'] = fingerprint
+    track_data['engine_source'] = 'local_engine' if IS_LOCAL_ENGINE else 'render'
+    track_data['analysis_version'] = ANALYSIS_VERSION
+    track_data['platform'] = subida.plataforma
+    # Huella acustica + cluster para la memoria colectiva por sonido.
+    _attach_acoustic(track_data, tmp_path)
+    if not track_data.get('chromaprint') and vieja.get('chromaprint'):
+        # fpcalc no ha podido esta vez: la de antes es la del mismo audio.
+        track_data['chromaprint'] = vieja['chromaprint']
+        track_data['acoustic_id'] = vieja.get('acoustic_id')
+    db.save_track(track_data)
+    if vieja.get('id') and vieja['id'] != fingerprint:
+        db.delete_track(vieja['id'])  # una fila antigua, con otro id
+
+    # Lo mejor del cluster acustico (otra version del mismo audio con fuente
+    # superior) y lo que los programas de DJ de otros dicen de el lo aplica
+    # `_mejorar_con_la_comunidad` al salir de /analyze, para TODOS los caminos.
+    # El motor local pregunta a Render SOLO aqui, en el analisis nuevo, que ya
+    # tarda segundos: en los aciertos de cache seria un viaje a Render por tema
+    # (ver `_lo_mejor_para`).
+    if IS_LOCAL_ENGINE:
+        _mejorar_con_la_comunidad(result, fingerprint, a_render=True)
+
+    # El aparato va (BUG-01): sin él, `dj_count` no podia contar DJs distintos
+    # y devolvia 1 para siempre.
+    try:
+        db.increment_popularity(fingerprint, subida.aparato or '')
+    except Exception as e:  # noqa: BLE001 - contar nunca tumba /analyze
+        logger.warning(f"[Popularidad] no se pudo contar: {e}")
+
+    # El preview no bloquea si falla, y el fallo va a analysis_errors con
+    # endpoint='preview' para que el panel admin pueda contar la tasa.
+    try:
+        _preview_si_falta(result, fingerprint, tmp_path)
+    except Exception as preview_err:  # noqa: BLE001
+        import traceback
+        logger.error(f"  [Preview] Error (no crítico): {preview_err}")
+        _apuntar_error(subida, fingerprint, preview_err,
+                       traceback.format_exc(), 'preview')
+
+    # Auto-upload a Render como cache comunitario (solo en modo local)
+    if IS_LOCAL_ENGINE:
+        _upload_to_render_cache(track_data, subida.aparato or '')
+
+    result.fingerprint = fingerprint
+    return result
+
+
+def _apuntar_error(subida: _Subida, fingerprint: Optional[str], e: Exception,
+                   traza: str, donde: str) -> None:
+    """En `analysis_errors`, para el panel. El nombre del fichero se guarda
+    como hash (`log_analysis_error`). Nunca rompe nada."""
+    try:
+        db.log_analysis_error(
+            device_id=subida.aparato, filename=subida.nombre,
+            fingerprint=fingerprint, error_class=type(e).__name__,
+            error_msg=str(e), traceback_str=traza, endpoint=donde)
+    except Exception as log_err:  # noqa: BLE001
+        logger.warning(f"[Telemetry] no se pudo apuntar un error: {log_err}")
+
+
+def _es_audio_ilegible(e: Exception) -> bool:
+    """¿Es un fichero roto (un dato del cliente) y no un fallo del servidor?
+
+    Cuando librosa Y ffmpeg fallan, `robust_audio_load` propaga el
+    `CalledProcessError` de ffmpeg: corrupto, vacio o con un codec que ffmpeg no
+    abre. Tambien lo es una señal VACIA o demasiado corta, que revienta aguas
+    abajo con `ParameterError` («Input signal length=0 is too short for 7-octave
+    CQT»). No hay nada que arreglar en el servidor, y antes ensuciaba el panel
+    (18x desde un aparato con ficheros rotos): WARNING y sin telemetria."""
+    msg = str(e).lower()
+    return (isinstance(e, subprocess.CalledProcessError)
+            or msg.startswith('empty_audio_signal')
+            or (type(e).__name__ == 'ParameterError'
+                and ('length=0' in msg or 'too short' in msg)))
+
+
+def _analisis_fallido(subida: _Subida, fingerprint: str, e: Exception,
+                      tmp_path: str) -> AnalysisResult:
+    """El análisis no ha salido: se contesta con lo que se sepa del tema (las
+    etiquetas y el nombre) a BPM 0, con su motivo en `fallo`, y se guarda como
+    fallido SI no hay nada mejor de ese audio."""
+    import traceback
+    ilegible = _es_audio_ilegible(e)
+    if ilegible:
+        logger.warning(f"[decode] audio ilegible — cliente subio fichero "
+                       f"corrupto: {subida.nombre} ({type(e).__name__})")
+    else:
+        # exc_info asegura que handlers que descartan \n en el message (uvicorn
+        # default formatter) sigan recibiendo el traceback.
+        logger.error(f"ERROR en análisis de audio: {type(e).__name__}: {e}",
+                     exc_info=e)
+        _apuntar_error(
+            subida, None, e,
+            ''.join(traceback.format_exception(type(e), e, e.__traceback__)),
+            '/analyze')
+
+    logger.info(f" Intentando fallback para: {subida.nombre}")
+    try:
+        # Las etiquetas, aunque el audio esté corrupto.
+        id3_data = {}
+        if ARTWORK_ENABLED:
             try:
-                from audd_helper import is_garbage_metadata, should_trigger_audd
-                # El guard de metadata-basura se queda: si el track SI acabo
-                # identificado, AudD hizo su trabajo y no hay nada que excusar.
-                # Sin el, un track recien identificado por la llamada que agoto
-                # el cap se reportaria como "no corrio", que es falso.
-                from audd_helper import cupo_de_render_lleno
-                if (IS_LOCAL_ENGINE and not AUDD_API_TOKEN
-                        and cupo_de_render_lleno()):
-                    # El motor sin token: el cupo es el que pone Render, y con
-                    # él lleno AudD no ha mirado el tema, tenga el nombre que
-                    # tenga. Sin esto, uno con nombre limpio salía como «ya
-                    # estaba bien» y el cliente lo silenciaba para siempre.
-                    result.audd_skipped_reason = 'daily cap reached (Render)'
-                    result.audd_daily_cap_reached = True
-                elif result.audd_skipped_reason:
-                    pass  # el cupo de la cuenta: ya lo dice el análisis
-                elif is_garbage_metadata(result.artist, result.title) and db is not None:
-                    _corrio, _motivo = should_trigger_audd(
-                        result.artist,
-                        result.title,
-                        result.duration or 0,
-                        fingerprint,
-                        db,
-                        min_duration=AUDD_MIN_DURATION,
-                        max_duration=AUDD_MAX_DURATION,
-                        daily_cap=LIMPIAR_AUDD_TOTAL_DIA,
-                        cooldown_days=AUDD_COOLDOWN_DAYS,
-                        force=True,
-                    )
-                    if not _corrio:
-                        result.audd_skipped_reason = _motivo
-                        # Se mantiene el booleano de antes: hay clientes en la
-                        # calle que solo saben leer este campo.
-                        if _motivo.startswith('daily cap'):
-                            result.audd_daily_cap_reached = True
-                        logger.info(
-                            "[AudD-force] no corrio para %s: %s",
-                            (file.filename or '?')[:60], _motivo,
-                        )
-            except Exception:
-                pass
+                id3_data = extract_id3_metadata(tmp_path)
+            except Exception as id3_error:  # noqa: BLE001
+                logger.warning("ID3 extract fallo en %s: %s",
+                               subida.nombre, id3_error)
+        parsed = parse_filename(subida.nombre)
+        result = AnalysisResult(
+            title=(id3_data.get('title') or parsed.get('title')
+                   or subida.nombre),
+            artist=(id3_data.get('artist') or parsed.get('artist')
+                    or 'Artista Desconocido'),
+            album=id3_data.get('album'),
+            duration=0,
+            bpm=0,
+            bpm_confidence=0,
+            bpm_source="pending",  # Marcado como pendiente
+            key=None,
+            camelot=None,
+            key_confidence=0,
+            key_source="pending",
+            energy_raw=0,
+            energy_normalized=0,
+            energy_dj=5,  # Valor medio por defecto
+            genre=id3_data.get('genre') or 'Unknown',
+            genre_source="pending",
+            track_type="unknown",
+            has_intro=False,
+            has_buildup=False,
+            has_drop=False,
+            has_breakdown=False,
+            has_outro=False,
+            structure_sections=[],
+            has_vocals=False,
+            has_heavy_bass=False,
+            has_pads=False,
+            groove_score=0,
+            swing_factor=0,
+            percussion_density=0,
+            mix_energy_start=0,
+            mix_energy_end=0,
+            drop_timestamp=0,
+            cue_points=[],
+            first_beat=0,
+            beat_interval=0,
+            artwork_embedded=False,
+            artwork_url=None,
+        )
+        # Por qué falló y cuántas veces lleva, para saber si se reintenta
+        # (`analisis_fallido`): un fichero ilegible no; un error nuestro, como
+        # mucho tres veces más. El motivo va también en la respuesta: la app lo
+        # enseña en «Imports fallidos».
+        result.fallo = (analisis_fallido.ILEGIBLE if ilegible
+                        else analisis_fallido.ERROR)
+        result.fingerprint = fingerprint
 
-        # Parsear nombre si falta metadata
-        if not result.artist or not result.title:
-            parsed = parse_filename(file.filename)
-            if not result.artist and parsed['artist']:
-                result.artist = parsed['artist']
-            if not result.title:
-                result.title = parsed['title']
-
-        # Intentar AcousticBrainz (SOLO si no tenemos Discogs/MusicBrainz)
-        ab_genre = None
-        if result.genre_source not in ["discogs", "musicbrainz"]:
-            ab_genre = get_acousticbrainz_genre(
-                fingerprint=fingerprint,
-                artist=result.artist,
-                title=result.title
-            )
-
-        # ================================================================
-        # PRIORIDAD DE GENERO:
-        #   Consenso >=3 > Discogs > MusicBrainz > ID3 > AcousticBrainz > Analisis
-        # ================================================================
-        # Un cambio hecho a mano llega a los demás con TRES cuentas, nunca con
-        # menos (decisión owner 2026-09-26: «un DJ puede estar equivocado,
-        # pero tres no»). Hasta ese día dos votos de género se aplicaban como
-        # `suggestion_2`, que gana al análisis y a Discogs.
-        genre_consensus = consensus.get('genre')
-        if genre_consensus and genre_consensus[1] >= MIN_CUENTAS_CAMBIO_MANUAL:
-            result.genre = genre_consensus[0]
-            result.genre_source = f"consensus_{genre_consensus[1]}"
-        elif result.genre_source in ["discogs", "musicbrainz"]:
-            pass
-        elif result.genre_source == "id3":
-            if ab_genre and ab_genre.lower() not in ["electronic", "dance"]:
-                result.subgenre = result.genre
-                result.genre = ab_genre
-                result.genre_source = "acousticbrainz"
-        elif ab_genre:
-            result.genre = ab_genre
-            result.genre_source = "acousticbrainz"
-
-        _aplicar_el_consenso(result, consensus)
-
-        # Guardar en BD. engine_source distingue render vs local_engine
-        # para que el panel admin pueda comparar latencias y cobertura por
-        # motor. Se marca aqui porque /analyze es la unica via de creacion
-        # de tracks "analizados" (vs los del fallback de mas abajo, que son
-        # tracks pendientes y no representan analisis reales).
+        previa = db.get_track_by_fingerprint(fingerprint)
+        if previa and (previa.get('bpm') or 0) > 0:
+            # Un reanálisis que falla no se lleva el análisis que ya había: es
+            # de todos los que tienen ese audio.
+            logger.info(f"[Fallback] {fingerprint[:8]}... ya tenía un análisis "
+                        f"bueno: se queda")
+            return result
         track_data = result.model_dump()
         track_data['id'] = fingerprint
-        track_data['filename'] = file.filename
-        track_data['fingerprint'] = fingerprint
-        track_data['engine_source'] = 'local_engine' if IS_LOCAL_ENGINE else 'render'
-        track_data['analysis_version'] = ANALYSIS_VERSION
-        # Plataforma del cliente. Otro eje que engine_source: movil y la build
-        # del Mac App Store van los DOS a Render, asi que ese campo no los
-        # separa — y son justo los dos sitios donde la huella acustica no se
-        # puede generar (en movil no existe el backfill; en MAS el sandbox
-        # impide que fpcalc abra ficheros). Sin esto no hay forma de saber cual
-        # de los dos pesa mas en el 64% sin huella.
-        #
-        # La cabecera la manda el cliente desde hace versiones y nadie la leia.
-        track_data['platform'] = client_platform(request)
-        # Huella acustica + cluster para la memoria colectiva por sonido.
-        def _huella_y_guardar():
-            _attach_acoustic(track_data, tmp_path)
-            db.save_track(track_data)
-        await run_in_threadpool(_huella_y_guardar)
-        # Lo mejor del cluster acustico (otra version del mismo audio con
-        # fuente superior) y lo que los programas de DJ de otros dicen de el
-        # lo aplica `_mejorar_con_la_comunidad` al salir de /analyze, para
-        # TODOS los caminos. El motor local pregunta a Render SOLO aqui, en el
-        # analisis nuevo, que ya tarda segundos: en los aciertos de cache seria
-        # un viaje a Render por tema (ver `_lo_mejor_para`).
-        if IS_LOCAL_ENGINE:
-            await run_in_threadpool(
-                _mejorar_con_la_comunidad, result, fingerprint, a_render=True)
-
-        # Incrementar contador de popularidad. El device_id va AHORA (BUG-01):
-        # la cabecera ya se leia unas lineas mas arriba para la contabilidad de
-        # AudD, pero aqui no se pasaba, asi que `dj_count` no podia contar DJs
-        # distintos y devolvia 1 para siempre.
-        try:
-            db.increment_popularity(
-                fingerprint, request.headers.get('X-Device-Id') or '',
-            )
-        except Exception:
-            pass
-
-        # Generar preview snippet (no bloquea si falla).
-        # Logueamos fallos en analysis_errors con endpoint='preview' para
-        # que el panel admin pueda contar la tasa de fallo del generador.
-        try:
-            preview_path = await run_in_threadpool(
-                generate_preview_snippet,
-                file_path=tmp_path,
-                fingerprint=fingerprint,
-                drop_timestamp=result.drop_timestamp,
-                duration=result.duration,
-            )
-            if preview_path:
-                result.preview_url = f"{BASE_URL}/preview/{fingerprint}"
-                # Si somos engine local, empuja el snippet al Render remoto
-                # para que otros dispositivos puedan reproducirlo al instante.
-                _push_preview_async(fingerprint, preview_path)
-        except Exception as preview_err:
-            logger.error(f"  [Preview] Error (no crítico): {preview_err}")
-            try:
-                import traceback as _tb
-                db.log_analysis_error(
-                    device_id=None,
-                    filename=file.filename,
-                    fingerprint=fingerprint,
-                    error_class=type(preview_err).__name__,
-                    error_msg=str(preview_err),
-                    traceback_str=_tb.format_exc(),
-                    endpoint='preview',
-                )
-            except Exception:
-                pass
-
-        # Auto-upload a Render como cache comunitario (solo en modo local)
-        if IS_LOCAL_ENGINE:
-            _upload_to_render_cache(
-                track_data, request.headers.get('X-Device-Id') or '')
-
-        result.fingerprint = fingerprint
+        track_data['filename'] = subida.nombre
+        track_data['analysis_status'] = 'failed'  # Marcador especial
+        track_data['intentos_fallidos'] = analisis_fallido.intentos_tras(previa)
+        # La plataforma SI se sella, igual que en el camino normal. El motor
+        # (`engine_source`) no, y eso es una decision aparte. Sin la plataforma,
+        # una rafaga de fallbacks (289 en 7 dias el 27-sep) no se podia leer sin
+        # abrir los logs: ni de donde venia ni si era un solo DJ. El aparato lo
+        # apunta `registrar_analista` al salir.
+        track_data['platform'] = subida.plataforma
+        db.save_track(track_data)
+        logger.info(f"Fallback creado: {result.artist} - {result.title} "
+                    f"(análisis pendiente)")
         return result
-    except Exception as e:
-        import traceback
-        error_detail = traceback.format_exc()
+    except Exception as fallback_error:  # noqa: BLE001
+        logger.error(f"Fallback también falló: {fallback_error}")
+        raise HTTPException(500, f"Error analizando: {e}")
 
-        # Distinguir "audio genuinamente ilegible" (problema de DATOS del
-        # cliente, no bug del backend) de un error real accionable. Cuando
-        # librosa Y el fallback ffmpeg fallan, robust_audio_load propaga el
-        # CalledProcessError de ffmpeg: el fichero subido esta corrupto/vacio
-        # o con un codec que ffmpeg no abre. No hay nada que arreglar en el
-        # servidor — antes esto ensuciaba el panel admin (ej. 18x desde 1
-        # device con ficheros rotos), tratandolo como un fallo del backend.
-        # Mismo criterio que los timeouts de AudD: WARNING y NO se registra en
-        # la telemetria de errores. El fallback de abajo igualmente devuelve un
-        # resultado degradado (pending) + 200, asi que el track aparece con la
-        # metadata del filename.
-        # Tambien es "dato del cliente" (no bug del backend) cuando el fichero
-        # decodifica a una señal VACIA/demasiado corta: librosa revienta aguas
-        # abajo con ParameterError "Input signal length=0 is too short for
-        # 7-octave CQT". Antes caia en la rama de ERROR real y ensuciaba la
-        # telemetria del panel admin igual que el CalledProcessError. Mismo
-        # criterio: WARNING, sin telemetria, fallback degradado + 200.
-        _emsg = str(e).lower()
-        is_empty_signal = (
-            (type(e).__name__ == 'ParameterError'
-             and ('length=0' in _emsg or 'too short' in _emsg))
-            or _emsg.startswith('empty_audio_signal')
-        )
-        is_corrupt_audio = isinstance(e, subprocess.CalledProcessError) or is_empty_signal
-
-        if is_corrupt_audio:
-            logger.warning(
-                f"[decode] audio ilegible — cliente subio fichero corrupto: "
-                f"{file.filename} ({type(e).__name__})"
-            )
-        else:
-            # exc_info=True asegura que handlers que descartan \n en el message
-            # (uvicorn default formatter) sigan recibiendo el traceback via el
-            # campo exc_info del LogRecord. Sin esto, en Render solo veiamos
-            # "ERROR en anlisis de audio:" sin contexto. Ademas pasamos el
-            # tipo y mensaje en el header del log para verlo de un vistazo.
-            logger.error(
-                f"ERROR en anlisis de audio: {type(e).__name__}: {e}",
-                exc_info=True,
-            )
-
-            # Telemetria privacy-first: registra el error en analysis_errors
-            # para que el panel admin lo muestre. Filename se hashea dentro
-            # de log_analysis_error. device_id viene del header X-Device-Id
-            # cuando el cliente lo manda (cliente desktop lo hace en sync;
-            # /analyze raw no siempre lo incluye).
-            try:
-                db.log_analysis_error(
-                    device_id=request.headers.get("X-Device-Id"),
-                    filename=file.filename,
-                    fingerprint=None,
-                    error_class=type(e).__name__,
-                    error_msg=str(e),
-                    traceback_str=error_detail,
-                    endpoint='/analyze',
-                )
-            except Exception:
-                # No bloquear el flow si la tabla aun no esta migrada.
-                pass
-
-        # ==================== FALLBACK: Track corrupto ====================
-        # Intentar crear resultado bsico con ID3 y/o filename
-        logger.info(f" Intentando fallback para: {file.filename}")
-
-        try:
-            # Intentar fingerprint del contenido primero
-            try:
-                fingerprint = await run_in_threadpool(
-                    calculate_fingerprint, tmp_path)
-            except Exception:
-                # Si falla (archivo muy corrupto), usar md5 del nombre
-                fingerprint = hashlib.md5(file.filename.encode()).hexdigest()
-            
-            # Intentar leer metadatos ID3 aunque el audio est(c) corrupto
-            id3_data = {}
-            if ARTWORK_ENABLED:
-                try:
-                    id3_data = await run_in_threadpool(
-                        extract_id3_metadata, tmp_path)
-                except Exception as e:
-                    logger.warning("ID3 extract fallo en %s: %s", file.filename, e)
-            
-            # Parsear filename
-            parsed = parse_filename(file.filename)
-            
-            artist = id3_data.get('artist') or parsed.get('artist') or 'Artista Desconocido'
-            title = id3_data.get('title') or parsed.get('title') or file.filename
-            
-            # Crear resultado mnimo marcado como "pendiente"
-            result = AnalysisResult(
-                title=title,
-                artist=artist,
-                album=id3_data.get('album'),
-                duration=0,
-                bpm=0,
-                bpm_confidence=0,
-                bpm_source="pending",  # Marcado como pendiente
-                key=None,
-                camelot=None,
-                key_confidence=0,
-                key_source="pending",
-                energy_raw=0,
-                energy_normalized=0,
-                energy_dj=5,  # Valor medio por defecto
-                genre=id3_data.get('genre') or 'Unknown',
-                genre_source="pending",
-                track_type="unknown",
-                has_intro=False,
-                has_buildup=False,
-                has_drop=False,
-                has_breakdown=False,
-                has_outro=False,
-                structure_sections=[],
-                has_vocals=False,
-                has_heavy_bass=False,
-                has_pads=False,
-                groove_score=0,
-                swing_factor=0,
-                percussion_density=0,
-                mix_energy_start=0,
-                mix_energy_end=0,
-                drop_timestamp=0,
-                cue_points=[],
-                first_beat=0,
-                beat_interval=0,
-                artwork_embedded=False,
-                artwork_url=None,
-            )
-            
-            # Por qué falló y cuántas veces lleva, para saber si se reintenta
-            # (`analisis_fallido`): un fichero ilegible no; un error nuestro,
-            # como mucho tres veces más. El motivo va también en la respuesta:
-            # la app lo enseña en «Imports fallidos».
-            result.fallo = (analisis_fallido.ILEGIBLE if is_corrupt_audio
-                            else analisis_fallido.ERROR)
-
-            # Guardar en BD (marcado como pendiente de anlisis real)
-            track_data = result.model_dump()
-            track_data['id'] = fingerprint
-            track_data['filename'] = file.filename
-            track_data['fingerprint'] = fingerprint
-            track_data['analysis_status'] = 'failed'  # Marcador especial
-            track_data['intentos_fallidos'] = analisis_fallido.intentos_tras(
-                db.get_track_by_fingerprint(fingerprint))
-            # La plataforma SI se sella, igual que en el camino normal. El
-            # motor (`engine_source`) no, y eso es una decision aparte. Sin la
-            # plataforma, una rafaga de fallbacks (289 en 7 dias el 27-sep) no
-            # se podia leer sin abrir los logs: ni de donde venia ni si era un
-            # solo DJ. El aparato lo apunta `registrar_analista` al salir.
-            track_data['platform'] = client_platform(request)
-            db.save_track(track_data)
-            
-            logger.info(f"Fallback creado: {artist} - {title} (anlisis pendiente)")
-            
-            result.fingerprint = fingerprint
-            return result
-            
-        except Exception as fallback_error:
-            logger.error(f"Fallback tambi(c)n fall: {fallback_error}")
-            raise HTTPException(500, f"Error analizando: {str(e)}")
-    finally:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
 
 @app.post("/correction")
 def save_correction(request: CorrectionRequest, http: Request):
@@ -4144,370 +3789,119 @@ def save_correction(request: CorrectionRequest, http: Request):
 
 @app.post("/identify")
 async def identify_track(request: Request, file: UploadFile = File(...)):
-    """
-    Identifica un track usando AudD y hace RE-ANALISIS COMPLETO.
+    """«Identificar» de la biblioteca del móvil: quién es este fichero y de qué
+    género, con lo que ya se midió de él (BPM, tonalidad) si está analizado.
 
-    Flujo:
-    1. AudD identifica artista/ttulo
-    2. Busca g(c)nero en Discogs con el nuevo nombre
-    3. Intenta re-analizar audio (BPM, Key, Energy)
-    4. Busca artwork online
-    5. Actualiza todo en BD
-    """
-    # Rate limiting — endpoint caro (AudD + Discogs + re-analisis).
+    Es lo mismo que «Limpiar metadata» (`_identidad_y_genero` con
+    `force_audd`): la identidad verificada si ya se sabe, el cupo por cuenta y
+    su techo, y Discogs/MusicBrainz comprobando que sea ese tema. Hasta el
+    2026-12-27 hacía otra cosa: analizaba el tema entero otra vez EN el event
+    loop (Render no atendía a nadie mientras), sin cupo ninguno, y guardaba lo
+    que salía —sin estructura, sin cues, con la rejilla a medias— encima del
+    análisis bueno que tenían todos."""
     check_rate_limit(get_client_ip(request))
-
-    try:
-        from api_config import AUDD_API_TOKEN
-    except ImportError:
-        AUDD_API_TOKEN = None
-
     if not hay_audd(AUDD_API_TOKEN):
-        raise HTTPException(500, "AudD API token no configurado")
-    
-    tmp_path = None
-    fragment_path = None
-    
+        raise HTTPException(503, "Identificar no está disponible")
+    tmp_path = await _recibir_audio(file)
+    subida = _Subida(
+        nombre=file.filename, aparato=request.headers.get('X-Device-Id'),
+        plataforma=client_platform(request), force_audd=True)
     try:
-        # Upload streaming a disco en bloques de 1 MB (mismo patrón que /analyze)
-        # para no cargar el archivo entero en RAM de Render.
-        #
-        # El tope de tamaño FALTABA aquí (lo tenía /analyze pero no /identify ni
-        # /recognize): el bucle escribía a disco sin comparar contra ningún
-        # máximo, así que un endpoint anónimo permitía llenar el disco
-        # persistente de Render con una sola petición. Mismo límite que
-        # /analyze para que el contrato sea uniforme.
-        total_bytes = 0
-        with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(file.filename)[1]) as tmp:
-            tmp_path = tmp.name
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if total_bytes > MAX_UPLOAD_BYTES:
-                    raise HTTPException(400, f"Archivo demasiado grande. Máximo: {MAX_UPLOAD_MB} MB")
-                tmp.write(chunk)
+        return await run_in_threadpool(_identificar, subida, tmp_path)
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 
-        logger.info(f"Identificando track: {file.filename}")
 
-        # Calcular fingerprint del CONTENIDO del archivo (igual que en /analyze)
+def _identificar(subida: _Subida, tmp_path: str) -> dict:
+    """El trabajo de /identify, en un hilo."""
+    try:
         fingerprint = calculate_fingerprint(tmp_path)
-        logger.info(f"  Fingerprint (contenido): {fingerprint[:12]}...")
-        
-        # ==================== PASO 1: IDENTIFICAR CON AUDD ====================
-        audio_to_send = tmp_path
-        
-        def _extract_fragment():
-            """Recorte de 20 s con librosa (CPU-bound) + escritura a disco."""
-            with silence_native_stderr():
-                y, sr = librosa.load(tmp_path, sr=22050, mono=True, duration=20, offset=30)
-            import soundfile as sf
-            out = tmp_path + "_fragment.wav"
-            sf.write(out, y, sr)
-            return out
+        fila = db.get_track_by_fingerprint(fingerprint) or {}
+        analizado = (fila.get('bpm') or 0) > 0
+        duracion = (fila.get('duration') if analizado else 0) \
+            or duracion_del_audio(tmp_path)
+        quien = _identidad_y_genero(
+            tmp_path, fingerprint, duracion, {}, subida.nombre,
+            force_audd=True, device_id=subida.aparato)
 
-        try:
-            # librosa es CPU-bound y sincrono: fuera del event loop.
-            fragment_path = await run_in_threadpool(_extract_fragment)
-            audio_to_send = fragment_path
-            logger.info(f"Fragmento extrado: 20 seg desde 0:30")
-        except Exception as e:
-            logger.info(f"No se pudo extraer fragmento, usando archivo completo: {e}")
-
-        def _post_to_audd(path):
-            """POST a AudD (30 s de timeout) — red sincrona, al threadpool.
-            Un motor local sin token propio la pide a Render (`post_a_audd`)."""
-            return post_a_audd(
-                path,
-                {'api_token': AUDD_API_TOKEN,
-                 'return': 'spotify,deezer,apple_music,musicbrainz'},
-                30, via='identify')
-
-        audd_response = await run_in_threadpool(_post_to_audd, audio_to_send)
-        
-        if audd_response.status_code != 200:
-            raise HTTPException(500, f"Error AudD: {audd_response.status_code}")
-        
-        result = audd_response.json()
-
-        # Contabilidad del gasto AudD tambien en /identify (antes no se logueaba).
-        _identify_ok = result.get('status') == 'success' and bool(result.get('result'))
-        try:
-            _td = result.get('result') or {}
-            db.log_audd_call(
-                fingerprint=fingerprint, success=_identify_ok,
-                artist=_td.get('artist'), title=_td.get('title'),
-                source='identify')
-        except Exception as _e:
-            logger.warning(f"[Identify] log_audd_call fallo: {_e}")
-
-        if result.get('status') != 'success':
-            error_msg = result.get('error', {}).get('error_message', 'Unknown')
-            return {"status": "error", "message": error_msg}
-
-        track_data = result.get('result')
-        
-        if not track_data:
+        if not quien['identificado_por']:
+            cupo = quien['cupo_de_limpiar']
+            if cupo and cupo['lleno']:
+                # «Cupo lleno» no es «no se reconoce»: nadie ha mirado el tema.
+                raise HTTPException(429, {
+                    'code': 'CUPO_DE_IDENTIFICAR',
+                    'cupo_de_limpiar': {k: cupo[k]
+                                        for k in ('usadas', 'cupo', 'pro')}})
             return {"status": "not_found", "message": "No se pudo identificar"}
-        
-        # Extraer datos de AudD
-        artist = track_data.get('artist', '')
-        title = track_data.get('title', '')
-        album = track_data.get('album')
-        label = track_data.get('label')
-        release_date = track_data.get('release_date')
-        year = release_date[:4] if release_date and len(release_date) >= 4 else None
-        isrc = _isrc_de_audd(track_data)
 
-        logger.info(f"  AudD identifico: {artist} - {title}")
-        
-        # ==================== PASO 2: BUSCAR GENERO EN DISCOGS ====================
-        genre = "Electronic"
-        genre_source = "default"
-        
-        if GENRE_DETECTOR_ENABLED and genre_detector and artist and title:
-            logger.info(f"Buscando g(c)nero: {artist} - {title}")
-            try:
-                # Discogs y MusicBrainz son HTTP sincrono (MB ademas duerme 1 s
-                # incondicional por su rate-limit, y reintenta con timeout=20).
-                # Desde este handler async bloqueaban el event loop del unico
-                # worker hasta ~40 s por peticion.
-                discogs_result = await run_in_threadpool(
-                    genre_detector.get_discogs_genre, artist, title
-                )
-                if discogs_result and discogs_result.get('genre'):
-                    genre = discogs_result['genre']
-                    genre_source = "discogs"
-                    if not label and discogs_result.get('label'):
-                        label = discogs_result['label']
-                    if not year and discogs_result.get('year'):
-                        year = str(discogs_result['year'])
-                    logger.info(f"Discogs: {genre} | {label} ({year})")
-            except Exception as e:
-                logger.error(f"Error Discogs: {e}")
-            
-            if genre_source != "discogs":
-                try:
-                    mb_result = await run_in_threadpool(
-                        genre_detector.get_musicbrainz_info, artist, title
-                    )
-                    if mb_result and mb_result.get('genre'):
-                        genre = mb_result['genre']
-                        genre_source = "musicbrainz"
-                        logger.info(f"MusicBrainz: {genre}")
-                except Exception as e:
-                    logger.error(f"Error MusicBrainz: {e}")
-        
-        # ==================== PASO 3: RE-ANALIZAR AUDIO ====================
-        bpm = None
-        bpm_confidence = 0.0
-        key = None
-        camelot = None
-        energy_dj = 5
-        duration = 0.0
-        bpm_source = 'pending'
-        key_source = 'pending'
-        first_beat_re = 0.0
-        beat_interval_re = 0.0
-        logger.info(f"Re-analizando audio...")
-        try:
-            # Local: sr=44100 para maxima precision. Render: sr=22050 para ahorrar RAM.
-            analysis_sr = 44100 if IS_LOCAL_ENGINE else 22050
-            with silence_native_stderr():
-                y_full, sr_full = librosa.load(tmp_path, sr=analysis_sr, mono=True)
-            duration = librosa.get_duration(y=y_full, sr=sr_full)
-            
-            # BPM
-            # `beat_track_seguro`, no `librosa.beat.beat_track` a pelo: aqui el
-            # fallo de `trim` lo recogia el `except Exception` de todo el
-            # re-analisis, o sea que se perdian BPM, key Y energia por no poder
-            # recortar unos beats de los bordes.
-            tempo, beat_frames = beat_track_seguro(y_full, sr_full)
-            if hasattr(tempo, '__iter__'):
-                tempo = float(tempo[0])
-            bpm = round(tempo, 1)
-            bpm_source = 'analysis'
-            
-            # BPM confidence
-            beat_intervals = np.diff(librosa.frames_to_time(beat_frames, sr=sr_full))
-            bpm_confidence = 1.0 - min(np.std(beat_intervals) * 2, 0.5) if len(beat_intervals) > 0 else 0.5
-            
-            # MEJORA 3: Auto-correccion half/double
-            onset_env_re = librosa.onset.onset_strength(y=y_full, sr=sr_full)
-            bpm = try_bpm_double_half(y_full, sr_full, bpm, bpm_confidence, onset_env=onset_env_re)
-            # La rejilla, como en /analyze (`rejilla_y_bpm`): hasta el
-            # 2026-10-06 este reanalisis guardaba `first_beat` 0 y el BPM del
-            # bin de librosa a una cifra.
-            from spectral_classifier import bandas_de_audio
-            bandas_re = bandas_de_audio(y_full, sr_full)
-            first_beat_re, beat_interval_re, bpm = rejilla_y_bpm(
-                onset_env_re, sr_full / HOP_RASGOS, bpm, bpm_del_dsp=True,
-                graves=bandas_re[0] if bandas_re else None)
-            logger.info(f"BPM: {bpm} (confianza: {bpm_confidence:.2f})")
-            
-            # La tonalidad, con la misma función que /analyze
-            # (`tonalidad.tonalidad_del_audio`: croma log y perfil braw desde
-            # el 2026-11-10).
-            from tonalidad import tonalidad_del_audio
-            tono_re = tonalidad_del_audio(y_full, sr_full)
-            if tono_re:
-                key = tono_re['key']
-                camelot = get_camelot(key)
-                key_source = 'analysis'
-                logger.info(f"Key: {key} ({camelot})")
-            
-            # Energía: la escala de los dos caminos de /analyze.
-            rms = librosa.feature.rms(y=y_full)[0]
-            avg_rms = float(np.mean(rms))
-            energy_dj = nivel_de_energia(avg_rms)
-            logger.info(f"Energy: {energy_dj} (raw: {avg_rms:.4f})")
-            
-        except Exception as e:
-            logger.error(f"Re-anlisis fall: {e}")
-            # FALLBACK 1: Buscar en BD colectiva
-            if artist and title:
-                logger.info(f"Buscando en BD colectiva...")
-                collective_data = search_collective_db(artist, title)
-                if collective_data:
-                    if collective_data.get('bpm'):
-                        bpm = collective_data['bpm']
-                        bpm_confidence = 0.9
-                        bpm_source = 'collective'
-                        logger.info(f"BD Colectiva BPM: {bpm}")
-                    if collective_data.get('key'):
-                        key = collective_data['key']
-                        camelot = collective_data.get('camelot') or get_camelot(key)
-                        key_source = 'collective'
-                        logger.info(f"BD Colectiva Key: {key} ({camelot})")
-                    if collective_data.get('duration') and collective_data['duration'] > 0:
-                        duration = collective_data['duration']
-                else:
-                    logger.info(f"No encontrado en BD colectiva")
-
-        # ==================== PASO 4: BUSCAR ARTWORK ====================
-        artwork_url = None
-        artwork_source = None
-        
-        if artist and title and search_artwork_online:
-            logger.info(f"   Buscando artwork...")
-            artwork_info = search_artwork_online(artist, title)
-            if artwork_info:
-                saved_filename = save_artwork_to_cache(fingerprint, artwork_info['data'], artwork_info['mime_type'])
+        artist, title = quien['artist'], quien['title']
+        # La portada del FICHERO gana (`elegir_portada`); si no la tiene, la
+        # exacta de AudD o la de una búsqueda con el nombre bueno.
+        artwork_url = artwork_source = None
+        if ARTWORK_ENABLED:
+            portada, embebida, artwork_source = elegir_portada(
+                tmp_path, artist, title, quien['audd_artwork'])
+            if portada:
+                guardada = save_artwork_to_cache(
+                    fingerprint, portada['data'], portada['mime_type'])
                 artwork_url = f"{BASE_URL}/artwork/{fingerprint}"
-                artwork_source = artwork_info.get('source', 'online')
-                _push_artwork_async(fingerprint, os.path.join(ARTWORK_CACHE_DIR, saved_filename))
-                logger.info(f"Artwork: {artwork_source} ({artwork_info['size']} bytes)")
-            else:
-                logger.info(f"No se encontr artwork")
-        elif not search_artwork_online:
-            logger.info(f"search_artwork_online no disponible")
-        
-        # ==================== PASO 5: ACTUALIZAR BD ====================
-        track_db_data = {
-            'id': fingerprint,
-            'filename': file.filename,
-            'fingerprint': fingerprint,
-            'title': title,
-            'artist': artist,
-            'album': album,
-            'bpm': bpm,
-            'bpm_confidence': bpm_confidence,
-            'bpm_source': bpm_source,
-            'key': key,
-            'camelot': camelot,
-            'key_confidence': 0.8 if key else 0,
-            'key_source': key_source,
-            'energy_raw': 0,
-            'energy_normalized': 0,
-            'energy_dj': energy_dj,
-            'duration': duration,
-            'genre': genre,
-            'genre_source': genre_source,
-            'label': label,
-            'year': year,
-            'isrc': isrc,
-            'artwork_url': artwork_url,
-            'artwork_embedded': False,
-            'track_type': 'peak_time',
-            'track_type_source': 'waveform',
-            # Campos necesarios para que AnalysisResult funcione al recuperar
-            'has_intro': False,
-            'has_buildup': False,
-            'has_drop': False,
-            'has_breakdown': False,
-            'has_outro': False,
-            'structure_sections': [],
-            'has_vocals': False,
-            'has_heavy_bass': False,
-            'has_pads': False,
-            'groove_score': 0,
-            'swing_factor': 0,
-            'percussion_density': 0,
-            'mix_energy_start': 0,
-            'mix_energy_end': 0,
-            'drop_timestamp': 0,
-            'cue_points': [],
-            'first_beat': first_beat_re,
-            'beat_interval': beat_interval_re,
-        }
+                _push_artwork_async(
+                    fingerprint, os.path.join(ARTWORK_CACHE_DIR, guardada))
 
-        # Huella acustica + cluster para la memoria colectiva por sonido.
-        _attach_acoustic(track_db_data, tmp_path)
-        db.save_track(track_db_data)
-        logger.info(f"  Guardado en BD con fingerprint: {fingerprint[:12]}...")
-        
-        # ==================== RESPUESTA ====================
+        nuevo = {'artist': artist, 'title': title, 'album': quien['album'],
+                 'label': quien['label'], 'year': quien['year'],
+                 'isrc': quien['audd_isrc'], 'artwork_url': artwork_url}
+        # El género que se busca con el nombre bueno sustituye al del análisis y
+        # al de la etiqueta (como en /analyze), nunca al de un programa de DJ,
+        # iTunes o la comunidad.
+        fuente = fila.get('genre_source')
+        if quien['genre'] and fuente != 'itunes' \
+                and get_source_priority(fuente) < 60:
+            nuevo.update(genre=quien['genre'],
+                         genre_source=quien['genre_source'])
+        nuevo = {k: v for k, v in nuevo.items() if v}
+        if analizado:
+            # Solo quién es: lo medido (BPM, rejilla, estructura, cues) y la
+            # huella acústica se quedan como están.
+            db.poner_identidad(fingerprint, nuevo)
         return {
             "status": "found",
             "artist": artist,
             "title": title,
-            "album": album,
-            "label": label,
-            "year": year,
-            "genre": genre,
-            "genre_source": genre_source,
-            "bpm": bpm,
-            "bpm_source": bpm_source,
-            "key": key,
-            "key_source": key_source,
-            "camelot": camelot,
-            "energy_dj": energy_dj,
-            "duration": duration,
+            "album": quien['album'],
+            "label": quien['label'],
+            "year": quien['year'],
+            "genre": nuevo.get('genre') or fila.get('genre'),
+            "genre_source": nuevo.get('genre_source') or fila.get('genre_source'),
+            "bpm": fila['bpm'] if analizado else None,
+            "bpm_source": fila.get('bpm_source') if analizado else None,
+            "key": fila.get('key') if analizado else None,
+            "key_source": fila.get('key_source') if analizado else None,
+            "camelot": fila.get('camelot') if analizado else None,
+            # La energía no se manda: la app de hasta la 2.11.0 la guardaba
+            # como si la hubiera puesto el DJ, y es la que ya tiene.
+            "energy_dj": None,
+            "duration": duracion,
             "artwork_url": artwork_url,
             "artwork_source": artwork_source,
-            "filename": file.filename,
-            "reanalyzed": True,
+            "filename": subida.nombre,
+            "reanalyzed": False,
         }
-        
-    except Exception as e:
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
         import traceback
-        tb = traceback.format_exc()
-        logger.error(f"Error identificando: {tb}")
-        # Persistir en analysis_errors: /identify relanza como HTTPException(500),
-        # que el middleware global ignora a proposito (solo loguea 500 NO
-        # manejados). Sin esto, un fallo real de /identify solo salia en los
-        # logs de Render y era invisible para el panel admin.
-        try:
-            db.log_analysis_error(
-                device_id=request.headers.get('X-Device-Id'),
-                filename=getattr(file, 'filename', None),
-                fingerprint=None,
-                error_class=type(e).__name__,
-                error_msg=str(e),
-                traceback_str=tb,
-                endpoint='/identify',
-            )
-        except Exception:
-            pass
-        # El texto de la excepción (rutas, SQL, internals) no debe viajar a un
-        # cliente anónimo: ya queda en el log de arriba con el detalle completo.
+        traza = traceback.format_exc()
+        logger.error(f"Error identificando: {traza}")
+        # A analysis_errors a mano: el middleware global ignora a propósito las
+        # HTTPException. Y el texto de la excepción (rutas, SQL) no viaja al
+        # cliente.
+        _apuntar_error(subida, None, e, traza, '/identify')
         raise HTTPException(500, "Error interno")
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        if fragment_path and os.path.exists(fragment_path):
-            os.unlink(fragment_path)
+
 
 # ==================== RECONOCIMIENTO DE AUDIO (SHAZAM-LIKE) ====================
 
@@ -5879,7 +5273,7 @@ class ClusterBestRequest(BaseModel):
 
 
 @app.post("/cluster-best")
-async def cluster_best_endpoint(request: ClusterBestRequest):
+def cluster_best_endpoint(request: ClusterBestRequest):
     """Dada la HUELLA ACUSTICA (chromaprint) de un track, resuelve el cluster en
     ESTA BD (Render, con la memoria colectiva de todos) y devuelve la MEJOR
     metadata (fuente mas fiable: rekordbox/beatport/consenso).
@@ -6323,7 +5717,7 @@ class BackfillFingerprintRequest(BaseModel):
 
 
 @app.post("/backfill-fingerprint")
-async def backfill_fingerprint_endpoint(
+def backfill_fingerprint_endpoint(
         request: BackfillFingerprintRequest,
         signed: bool = Depends(verify_write_auth)):
     """Backfill LIGERO de la huella acustica de un track YA analizado.
@@ -6734,7 +6128,7 @@ def _verify_admin_bearer(
 
 
 @app.delete("/admin/reset-database", dependencies=[Depends(_verify_admin_bearer)])
-async def reset_database(
+def reset_database(
     confirm: str = Query(..., description="Escribe 'CONFIRMAR' para borrar"),
     wipe_assets: bool = Query(
         False,
@@ -6867,7 +6261,7 @@ async def reset_database(
 
 
 @app.delete("/admin/clear-artwork-cache", dependencies=[Depends(_verify_admin_bearer)])
-async def clear_artwork_cache():
+def clear_artwork_cache():
     """Limpia solo el caché de artwork. Auth Bearer requerida."""
     try:
         if os.path.exists(ARTWORK_CACHE_DIR):

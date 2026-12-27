@@ -272,7 +272,7 @@ class TestVinculacionEntreDispositivos:
             client = _Client()
             headers: dict = {}
 
-        asyncio.run(se.sync_link_join(_Req(), _HttpReq()))
+        se.sync_link_join(_Req(), _HttpReq())
 
         row = conn.execute(
             "SELECT user_id, device_token FROM user_devices WHERE device_id = 'dja_movil'"
@@ -445,7 +445,7 @@ class TestFase25Enforcement:
             client = _Client()
             headers: dict = {}
 
-        asyncio.run(se.sync_link_join(_Req(), _HttpReq()))
+        se.sync_link_join(_Req(), _HttpReq())
 
         row = conn.execute(
             "SELECT user_id, device_token, token_seen_at FROM user_devices "
@@ -533,9 +533,8 @@ class TestReclamarDesdeUnaAppActualizada:
     un aparato con cuenta y sin token (decision owner, 2026-10-16)."""
 
     def _registrar(self, device_id):
-        import asyncio
-        return asyncio.run(se.sync_register(
-            se.RegisterRequest(device_id=device_id, device_type='macos')))
+        return se.sync_register(
+            se.RegisterRequest(device_id=device_id, device_type='macos'))
 
     def test_emitido_a_una_version_que_lo_ignoro_le_llega(self, conn):
         _register(conn, 'dja_74')

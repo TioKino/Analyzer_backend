@@ -179,9 +179,8 @@ def test_sin_graves_o_sin_resolucion_lo_de_siempre():
     assert fb_mal == fb_sin
 
 
-def test_los_tres_caminos_le_pasan_los_graves():
+def test_los_dos_caminos_le_pasan_los_graves():
     main_src = Path('main.py').read_text(encoding='utf-8')
     assert 'graves=bandas[0] if bandas else None' in main_src
-    assert 'graves=bandas_re[0]' in main_src
     chunked = Path('chunked_analyzer.py').read_text(encoding='utf-8')
     assert "graves=f['bass']" in chunked
