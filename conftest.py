@@ -66,6 +66,20 @@ def _panel_admin_calcula_al_pedir(monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _cada_prueba_con_su_cupo():
+    """Los límites por IP viven en memoria y aquí todas las pruebas son la misma
+    IP: según lo deprisa que fuera la suite, una se encontraba gastado el minuto
+    de las de antes (un 429 en Actions, y en verde en local)."""
+    validation = sys.modules.get('validation')
+    if validation is not None:
+        for modulo in (validation, sys.modules.get('routes.community')):
+            for limite in list(vars(modulo).values()) if modulo else ():
+                if isinstance(limite, validation.RateLimiter):
+                    limite._backend = limite._create_backend()
+    yield
+
+
 @pytest.fixture(scope="session")
 def test_config():
     """Configuración global para tests"""
