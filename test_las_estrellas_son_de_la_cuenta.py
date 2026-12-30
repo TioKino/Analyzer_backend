@@ -71,3 +71,20 @@ def test_sin_cuentas_cada_aparato_es_el_suyo(tmp_path):
     d = AnalysisDB(db_path=str(tmp_path / 'b.db'))
     d.rate_track(FP, 'mac', 4)
     assert d.get_my_rating(FP, 'movil') == 0
+
+
+def test_con_la_base_caida_no_se_dice_que_no_has_valorado_nada(monkeypatch):
+    # La app guarda tus estrellas y da por bueno lo que contesta el servidor:
+    # un 200 con «ninguna» las quitaba de la vista hasta el siguiente arranque.
+    from fastapi import HTTPException
+    from routes import community
+
+    class Caida:
+        def get_my_ratings_batch(self, *_):
+            raise RuntimeError('database is locked')
+
+    monkeypatch.setattr(community, 'db', Caida())
+    peticion = community.MyRatingsBatchRequest(fingerprints=[FP], device_id='mac')
+    with pytest.raises(HTTPException) as e:
+        community.get_my_ratings_batch(peticion)
+    assert e.value.status_code == 503

@@ -663,8 +663,9 @@ def get_my_ratings_batch(req: MyRatingsBatchRequest):
         return db.get_my_ratings_batch(
             req.fingerprints[:MAX_HUELLAS_POR_PETICION], req.device_id)
     except Exception as e:
+        # Un `{}` diría que no has valorado ninguno, y la app lo da por bueno.
         logger.error(f"[Community] Error my-ratings batch: {e}")
-        return {}
+        raise HTTPException(503, "No se han podido leer tus estrellas")
 
 
 class LibraryUpdatesRequest(BaseModel):
