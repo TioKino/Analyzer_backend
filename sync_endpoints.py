@@ -1323,6 +1323,9 @@ def sync_link_generate(req: LinkGenerateRequest):
         "code": code,
         "expires_at": expires,
         "user_id": user_id,
+        # Los que hay ahora: uno más, y es que alguien ha usado el código.
+        "linked_devices": _get_all_devices_for_user(conn, user_id),
+        "max_devices": MAX_DEVICES_PER_USER,
     }
 
 
@@ -2451,6 +2454,11 @@ def _pendiente_con(conn: sqlite3.Connection, device_id: str,
         # sube primero sus bloques; con uno de antes, baja primero, porque allí
         # subir es sustituir lo de los demás.
         "junta":       True,
+        # Quién hay en la cuenta. La lista solo salía al registrarse, así que
+        # el aparato que DABA el código no se enteraba nunca de que otro se
+        # había unido (desde el 2026-12-30).
+        "linked_devices": _get_all_devices_for_user(conn, user_id),
+        "max_devices":    MAX_DEVICES_PER_USER,
     }
 
 
