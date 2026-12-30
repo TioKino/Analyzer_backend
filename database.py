@@ -226,16 +226,70 @@ _TOL_FASE_REJILLA = 0.005
 
 
 def _coinciden_rejillas(a, b):
-    """¿Dicen lo mismo dos correcciones `(ajuste, fase, bpm_original)`?
+    """¿Dicen lo mismo dos correcciones `(ajuste, fase, bpm_original,
+    primer_beat)`?
 
     El ajuste es un DELTA sobre el BPM que cada uno tenía, y dos DJs pueden
     partir de BPMs distintos, así que se compara el BPM FINAL cuando los dos lo
-    saben. Si alguno no trae el original, solo queda comparar los deltas."""
+    saben. Si alguno no trae el original, solo queda comparar los deltas.
+
+    Con la fase pasa lo mismo: cuenta desde el ancla de SU análisis, y la
+    misma rejilla sobre dos anclas son dos fases. Lo que se puede comparar es
+    en qué segundo cae un beat (`primer_beat`, desde el 2026-12-30), y a un
+    número entero de beats es la misma rejilla. Quien no lo manda (una app de
+    antes) solo se compara con los que tampoco."""
     if a[2] > 0 and b[2] > 0:
         bpm_iguales = abs((a[2] + a[0]) - (b[2] + b[0])) <= _TOL_BPM_REJILLA
     else:
         bpm_iguales = abs(a[0] - b[0]) <= _TOL_BPM_REJILLA
-    return bpm_iguales and abs(a[1] - b[1]) <= _TOL_FASE_REJILLA
+    if not bpm_iguales:
+        return False
+    if (a[3] is None) != (b[3] is None):
+        return False
+    if a[3] is None:
+        return abs(a[1] - b[1]) <= _TOL_FASE_REJILLA
+    beat = 60.0 / (a[2] + a[0])
+    return abs(_al_beat_mas_cercano(b[3] - a[3], beat)) <= _TOL_FASE_REJILLA
+
+
+def _al_beat_mas_cercano(segundos, beat):
+    """[segundos] quitándole los beats enteros: entre −medio y +medio."""
+    return segundos - beat * round(segundos / beat)
+
+
+def _la_rejilla_de(grupo):
+    """La media de un grupo que coincide, lista para la respuesta.
+
+    `bpm` y `first_beat` son el tempo y el segundo de verdad, que valen sobre
+    cualquier análisis. `bpm_adjust` y `beat_offset` cuentan desde el análisis
+    de cada uno y son lo único que saben leer las apps de antes: si entre ellos
+    no coinciden, su media no es la rejilla de nadie y van a cero, que esas
+    apps no aplican."""
+    n = len(grupo)
+
+    def media(i):
+        return sum(g[i] for g in grupo) / n
+
+    r = {
+        'bpm_adjust': round(media(0), 4),
+        'beat_offset': round(media(1), 6),
+        'contributors': n,
+        'validated': True,
+        'original_bpm': round(media(2), 2),
+    }
+    if grupo[0][3] is None:
+        return r
+    bpm = sum(g[2] + g[0] for g in grupo) / n
+    beat = 60.0 / bpm
+    aqui = grupo[0][3]
+    primero = aqui + sum(
+        _al_beat_mas_cercano(g[3] - aqui, beat) for g in grupo) / n
+    r['bpm'] = round(bpm, 4)
+    r['first_beat'] = round(primero % beat, 6)
+    if any(abs(g[0] - grupo[0][0]) > _TOL_BPM_REJILLA
+           or abs(g[1] - grupo[0][1]) > _TOL_FASE_REJILLA for g in grupo):
+        r['bpm_adjust'] = r['beat_offset'] = 0.0
+    return r
 
 
 def _grupo_que_coincide(correcciones):
@@ -617,9 +671,11 @@ class AnalysisDB:
         # SIN created_at/updated_at (el CREATE IF NOT EXISTS no altera tablas
         # ya existentes). El INSERT de save_beat_grid_correction referencia
         # ambas columnas -> 500 "no column named created_at". ALTER idempotente.
-        for _bg_col in ('created_at', 'updated_at'):
+        # `first_beat` (2026-12-30): en qué segundo del audio cae un beat de la
+        # rejilla corregida. NULL en lo de antes.
+        for _bg_col in ('created_at TEXT', 'updated_at TEXT', 'first_beat REAL'):
             try:
-                conn.execute(f'ALTER TABLE beat_grid_corrections ADD COLUMN {_bg_col} TEXT')
+                conn.execute(f'ALTER TABLE beat_grid_corrections ADD COLUMN {_bg_col}')
             except sqlite3.OperationalError:
                 pass  # Ya existe
 
@@ -4714,8 +4770,13 @@ class AnalysisDB:
 
     def submit_beat_grid_correction(self, fingerprint: str, device_id: str,
                                      bpm_adjust: float, beat_offset: float,
-                                     original_bpm: float):
-        """Guarda o actualiza la correccion de beat grid de un DJ"""
+                                     original_bpm: float,
+                                     first_beat: Optional[float] = None):
+        """Guarda o actualiza la correccion de beat grid de un DJ.
+
+        `first_beat`: el segundo del audio en el que cae un beat de esa
+        rejilla. Es lo único que se puede comparar con la de otro DJ (ver
+        `_coinciden_rejillas`)."""
         fingerprint = self.canonical_community_key(fingerprint)
         from datetime import datetime
         now = datetime.utcnow().isoformat()
@@ -4723,14 +4784,16 @@ class AnalysisDB:
         try:
             c = conn.cursor()
             c.execute('''
-                INSERT INTO beat_grid_corrections (fingerprint, device_id, bpm_adjust, beat_offset, original_bpm, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO beat_grid_corrections (fingerprint, device_id, bpm_adjust, beat_offset, original_bpm, first_beat, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(fingerprint, device_id) DO UPDATE SET
                     bpm_adjust = excluded.bpm_adjust,
                     beat_offset = excluded.beat_offset,
                     original_bpm = excluded.original_bpm,
+                    first_beat = excluded.first_beat,
                     updated_at = excluded.updated_at
-            ''', (fingerprint, device_id, bpm_adjust, beat_offset, original_bpm, now, now))
+            ''', (fingerprint, device_id, bpm_adjust, beat_offset, original_bpm,
+                  first_beat if original_bpm > 0 else None, now, now))
             conn.commit()
         finally:
             conn.close()
@@ -4749,7 +4812,7 @@ class AnalysisDB:
 
         Ahora: un voto por CUENTA (el más reciente de sus aparatos), se busca
         el grupo más grande de correcciones que COINCIDEN (mismo BPM final a
-        ±0,02 y misma fase a ±5 ms) y solo si ese grupo llega a tres se
+        ±0,02 y el beat en el mismo sitio a ±5 ms, `_coinciden_rejillas`) y solo si ese grupo llega a tres se
         devuelve su media. Si no llega, el ajuste va a CERO: los clientes ya
         publicados aplican cualquier ajuste distinto de cero que les llegue,
         así que callarlo aquí es lo único que los frena.
@@ -4759,7 +4822,7 @@ class AnalysisDB:
         try:
             c = conn.cursor()
             c.execute(
-                'SELECT device_id, bpm_adjust, beat_offset, original_bpm, '
+                'SELECT device_id, bpm_adjust, beat_offset, original_bpm, first_beat, '
                 "COALESCE(updated_at, created_at, '') AS cuando "
                 'FROM beat_grid_corrections WHERE fingerprint = ?',
                 (fingerprint,),
@@ -4769,23 +4832,19 @@ class AnalysisDB:
             conn.close()
 
         cuentas = self.cuentas_de_votantes(r['device_id'] for r in filas)
-        correcciones = list(_un_voto_por_cuenta(
+        # Dejarla a cero es retirar la corrección, no votar por la rejilla de
+        # su análisis (que en lo de antes empieza en el segundo 0). Se mira
+        # después de quedarse con lo último de cada cuenta.
+        correcciones = [c for c in _un_voto_por_cuenta(
             ((r['device_id'], r['cuando'],
               (r['bpm_adjust'] or 0.0, r['beat_offset'] or 0.0,
-               r['original_bpm'] or 0.0))
+               r['original_bpm'] or 0.0, r['first_beat']))
              for r in filas),
             cuentas,
-        ).values())
+        ).values() if c[0] or c[1]]
         grupo = _grupo_que_coincide(correcciones)
         if len(grupo) >= MIN_CUENTAS_CAMBIO_MANUAL:
-            n = len(grupo)
-            return {
-                'bpm_adjust': round(sum(g[0] for g in grupo) / n, 4),
-                'beat_offset': round(sum(g[1] for g in grupo) / n, 6),
-                'contributors': n,
-                'validated': True,
-                'original_bpm': round(sum(g[2] for g in grupo) / n, 2),
-            }
+            return _la_rejilla_de(grupo)
         return {
             'bpm_adjust': 0.0,
             'beat_offset': 0.0,

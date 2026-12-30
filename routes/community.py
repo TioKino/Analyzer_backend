@@ -162,6 +162,10 @@ class BeatGridCorrectionRequest(BaseModel):
     bpm_adjust: float = 0.0
     beat_offset: float = 0.0
     original_bpm: float = 0.0
+    # El segundo del audio en el que cae un beat (desde el 2026-12-30): lo que
+    # se puede comparar entre DJs. `beat_offset` cuenta desde el análisis de
+    # cada uno.
+    first_beat: Optional[float] = None
 
 @community_router.post("/community/beat-grid")
 def submit_beat_grid_correction(request: BeatGridCorrectionRequest, http: Request):
@@ -170,7 +174,12 @@ def submit_beat_grid_correction(request: BeatGridCorrectionRequest, http: Reques
             and math.isfinite(request.beat_offset)
             and abs(request.beat_offset) <= 600
             and math.isfinite(request.original_bpm)
-            and 0 <= request.original_bpm <= 999):
+            and 0 <= request.original_bpm <= 999
+            and (request.first_beat is None
+                 or (math.isfinite(request.first_beat)
+                     and abs(request.first_beat) <= 36000))
+            and (request.original_bpm == 0
+                 or request.original_bpm + request.bpm_adjust > 0)):
         raise HTTPException(400, "Rejilla fuera de rango")
     _guard_vote_source(http, request.fingerprint, request.device_id)
     try:
@@ -180,6 +189,7 @@ def submit_beat_grid_correction(request: BeatGridCorrectionRequest, http: Reques
             bpm_adjust=request.bpm_adjust,
             beat_offset=request.beat_offset,
             original_bpm=request.original_bpm,
+            first_beat=request.first_beat,
         )
         logger.info(
             f"[Community] Beat grid correction: fp={request.fingerprint[:8]}... "
@@ -209,7 +219,8 @@ class BeatGridBatchRequest(BaseModel):
 async def get_community_beat_grids(req: BeatGridBatchRequest):
     """Las rejillas de la comunidad de varios temas en UNA llamada, solo las
     VALIDADAS (tres cuentas que coinciden): {huella: {bpm_adjust,
-    beat_offset, contributors, validated, original_bpm}}. Lo usa el import de
+    beat_offset, contributors, validated, original_bpm}} y, si los tres dijeron
+    en qué segundo cae el beat, `bpm` y `first_beat`. Lo usa el import de
     escritorio, que pedía una por tema nuevo. Máximo 500."""
     fps = req.fingerprints or []
     if len(fps) > 500:
