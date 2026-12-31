@@ -218,6 +218,10 @@ def _reparto(votos_por_cuenta):
 # uno basta (ver `lo_importado_de`).
 MIN_CUENTAS_CAMBIO_MANUAL = 3
 
+# El otro id de aparato de la app hasta la 2.11.0 (ver `mudar_el_id_de_antes`):
+# 32 cifras hexadecimales. El del sync empieza por `dja_`.
+ES_UN_ID_DE_ANTES = re.compile(r'[0-9a-f]{32}').fullmatch
+
 # Dos correcciones de rejilla son «la misma» si el BPM final difiere menos de
 # esto y la fase menos de esto otro. Los controles de la app van de 0,01 BPM y
 # de 2 ms, así que dos DJs que cuadran el mismo tema caen dentro.
@@ -2281,16 +2285,22 @@ class AnalysisDB:
                                           max_examples=5):
         """MEMORIA COLECTIVA — que gano MI biblioteca desde `since`.
 
-        Dada la lista de fingerprints del usuario, cuenta cuantos de SUS tracks
-        recibieron aportaciones de OTROS DJs (cues, beat-grid, correcciones,
-        notas, ratings) despues de `since`. Es el gancho de retencion: da un
-        motivo real para volver a abrir la app ("12 temas tuyos mejoraron"), y
-        es el diferenciador frente a Rekordbox (alli el trabajo de otro DJ no
-        te llega nunca).
+        Dada la lista de fingerprints del usuario, cuenta en cuantos de SUS
+        tracks hay algo NUEVO de OTROS DJs desde `since` que el puede VER al
+        abrirlos. Es el gancho de retencion: da un motivo real para volver a
+        abrir la app ("12 temas tuyos mejoraron"), y es el diferenciador frente
+        a Rekordbox (alli el trabajo de otro DJ no te llega nunca).
 
-        `exclude_device_id`: NO contar lo que aporto el propio usuario — si no,
-        el aviso diria "tu biblioteca mejoro" por sus propios cues, que es
-        mentira y quema la confianza en el mensaje.
+        Lo que se ve (desde el 2026-12-31; contaba cualquier fila, y el aviso
+        mandaba a temas en los que no habia nada nuevo): los cues, cuando dos
+        cuentas coinciden y hay zona; la rejilla y las correcciones, cuando
+        coinciden tres, que es cuando llegan a los demas; las notas y las
+        estrellas, desde la primera.
+
+        `exclude_device_id`: NO contar lo que aporto el propio usuario, desde
+        CUALQUIERA de sus aparatos — si no, el aviso diria "tu biblioteca
+        mejoro" por los cues que puso ayer en el ordenador, que es mentira y
+        quema la confianza en el mensaje.
 
         Claves de lectura: cada fingerprint se busca bajo (a) su clave de
         CLUSTER acustico (donde se re-key-ean correcciones/beat-grid/notas/
@@ -2315,69 +2325,88 @@ class AnalysisDB:
             owner.setdefault(f, f)
             owner.setdefault(canon.get(f, f), f)
 
+        mios = self._aparatos(exclude_device_id)
         conn = self._open_conn()
         try:
             c = conn.cursor()
+
+            def por_lotes(claves, sql, extra=()):
+                claves = list(claves)
+                for i in range(0, len(claves), 900):
+                    lote = claves[i:i + 900]
+                    yield from c.execute(
+                        sql.format(claves=','.join('?' * len(lote))),
+                        [*lote, *extra]).fetchall()
+
             aids = {v for k, v in canon.items() if v != k}
-            if aids:
-                ph = ','.join('?' * len(aids))
-                c.execute(
-                    f'SELECT fingerprint, id, acoustic_id FROM tracks '
-                    f'WHERE acoustic_id IN ({ph})',
-                    list(aids),
-                )
-                # aid -> mi fp (el primero que lo reclame; un cluster solo puede
-                # corresponder a un track mio a efectos de conteo).
-                aid_owner = {}
-                for f in fps:
-                    a = canon.get(f)
-                    if a and a != f:
-                        aid_owner.setdefault(a, f)
-                for row in c.fetchall():
-                    mine = aid_owner.get(row['acoustic_id'])
-                    if not mine:
-                        continue
-                    if row['fingerprint']:
-                        owner.setdefault(row['fingerprint'], mine)
-                    if row['id']:
-                        owner.setdefault(row['id'], mine)
+            # aid -> mi fp (el primero que lo reclame; un cluster solo puede
+            # corresponder a un track mio a efectos de conteo).
+            aid_owner = {}
+            for f in fps:
+                a = canon.get(f)
+                if a and a != f:
+                    aid_owner.setdefault(a, f)
+            for row in por_lotes(
+                    aids, 'SELECT fingerprint, id, acoustic_id FROM tracks '
+                          'WHERE acoustic_id IN ({claves})'):
+                mine = aid_owner.get(row['acoustic_id'])
+                if not mine:
+                    continue
+                if row['fingerprint']:
+                    owner.setdefault(row['fingerprint'], mine)
+                if row['id']:
+                    owner.setdefault(row['id'], mine)
 
-            keys = list(owner.keys())
-            if not keys:
-                return {'tracks_updated': 0, 'by_type': {}, 'examples': []}
-            ph = ','.join('?' * len(keys))
-
-            # (3) una consulta por tabla. Cada una aporta (fingerprint, tipo).
-            #     `since` y `exclude_device_id` se aplican como filtros extra.
+            # (3) una consulta por tabla: en cuales hay algo nuevo de otro.
+            filtros, extra = '', []
+            if since:
+                filtros += ' AND {cuando} > ?'
+                extra.append(since)
+            if mios:
+                filtros += (' AND (device_id IS NULL OR device_id NOT IN ('
+                            + ','.join('?' * len(mios)) + '))')
+                extra.extend(mios)
+            a_la_vista = (' AND (SELECT COUNT(*) FROM community_note_denuncias '
+                          'd WHERE d.note_id = community_notes.id) < '
+                          f'{NOTA_OCULTA_CON_DENUNCIAS}')
             sources = [
-                ('cues', 'community_cues', 'fingerprint', 'created_at', 'device_id'),
-                ('beat_grid', 'beat_grid_corrections', 'fingerprint', 'created_at', 'device_id'),
-                ('notes', 'community_notes', 'fingerprint', 'created_at', 'device_id'),
-                ('ratings', 'track_ratings', 'fingerprint', 'rated_at', 'device_id'),
-                ('corrections', 'corrections', 'fingerprint', 'corrected_at', None),
+                ('cues', 'community_cues', 'created_at', ''),
+                ('beat_grid', 'beat_grid_corrections',
+                 'COALESCE(updated_at, created_at)', ''),
+                ('notes', 'community_notes', 'created_at', a_la_vista),
+                ('ratings', 'track_ratings', 'rated_at', ''),
+                ('corrections', 'corrections', 'corrected_at', ''),
+                ('corrections', 'community_overrides', 'created_at', ''),
             ]
-            by_type = {}
-            touched = set()
-            for label, table, fp_col, ts_col, dev_col in sources:
-                sql = (f'SELECT DISTINCT {fp_col} AS fp FROM {table} '
-                       f'WHERE {fp_col} IN ({ph})')
-                params = list(keys)
-                if since:
-                    sql += f' AND {ts_col} > ?'
-                    params.append(since)
-                if exclude_device_id and dev_col:
-                    sql += f' AND ({dev_col} IS NULL OR {dev_col} != ?)'
-                    params.append(exclude_device_id)
+            con_algo = {}
+            for label, table, cuando, ademas in sources:
+                sql = (f'SELECT DISTINCT fingerprint AS fp FROM {table} '
+                       'WHERE fingerprint IN ({claves})'
+                       + filtros.replace('{cuando}', cuando) + ademas)
                 try:
-                    c.execute(sql, params)
+                    hits = {owner[r['fp']]
+                            for r in por_lotes(owner, sql, extra)}
                 except sqlite3.OperationalError:
                     continue  # tabla/columna ausente en BDs viejas: se salta
-                hits = {owner[r['fp']] for r in c.fetchall() if r['fp'] in owner}
                 if hits:
-                    by_type[label] = len(hits)
-                    touched |= hits
+                    con_algo.setdefault(label, set()).update(hits)
 
-            # (4) ejemplos legibles (artist - title) para el mensaje de la UI.
+            # (4) y de esos, los que se ven.
+            if 'cues' in con_algo:
+                con_algo['cues'] = self._los_que_tienen_zona(
+                    con_algo['cues'], owner, por_lotes)
+            if 'beat_grid' in con_algo:
+                con_algo['beat_grid'] = set(
+                    self.get_community_beat_grids(con_algo['beat_grid']))
+            if 'corrections' in con_algo:
+                con_algo['corrections'] = {
+                    f for f in con_algo['corrections']
+                    if self._hay_correccion_de_todos(f)}
+
+            by_type = {k: len(v) for k, v in con_algo.items() if v}
+            touched = set().union(*con_algo.values()) if con_algo else set()
+
+            # (5) ejemplos legibles (artist - title) para el mensaje de la UI.
             examples = []
             if touched:
                 sample = list(touched)[:max_examples]
@@ -2406,6 +2435,30 @@ class AnalysisDB:
             return {}
         finally:
             conn.close()
+
+    def _los_que_tienen_zona(self, fps, owner, por_lotes) -> set:
+        """De [fps], los que tienen una zona de cues: es lo que se ve de los
+        cues de otros (dos cuentas que coinciden)."""
+        from community_cues_endpoint import _CUES_COLUMNS, aggregate_cues_into_zones
+        por_tema: Dict[str, list] = {}
+        for r in por_lotes(
+                [k for k, f in owner.items() if f in fps],
+                f'SELECT {_CUES_COLUMNS} FROM community_cues '
+                'WHERE fingerprint IN ({claves})'):
+            por_tema.setdefault(owner[r['fingerprint']], []).append(r)
+        cuentas = self.cuentas_de_votantes(
+            r['device_id'] for filas in por_tema.values() for r in filas)
+        return {f for f, filas in por_tema.items()
+                if aggregate_cues_into_zones(filas, 0, cuentas)}
+
+    def _hay_correccion_de_todos(self, fingerprint: str) -> bool:
+        """¿Coinciden tres cuentas en algún campo de este tema?"""
+        if any(votos >= MIN_CUENTAS_CAMBIO_MANUAL
+               for _, votos in self.get_all_consensus(fingerprint).values()):
+            return True
+        return any(self.get_community_consensus(fingerprint, campo)
+                   for campo in ('genre', 'subgenre', 'track_type', 'key',
+                                 'camelot', 'year'))
 
     def cluster_identities(self, acoustic_id):
         """(artist, title) de las copias del cluster que tienen AMBOS campos no
@@ -4797,6 +4850,35 @@ class AnalysisDB:
             conn.commit()
         finally:
             conn.close()
+
+    def mudar_el_id_de_antes(self, de_antes: str, device_id: str) -> int:
+        """Las rejillas que un aparato mandó con su OTRO id pasan al suyo.
+
+        Hasta la 2.11.0 la app tenía dos: el de siempre (el del sync, el de la
+        cuenta) y uno solo para `/community/beat-grid`. Ese no está en ninguna
+        cuenta, así que el PC y el Mac de un DJ valían por dos de los tres que
+        hacen falta, y «Borrar mis datos de la nube» no llegaba a sus filas.
+        Si con el de hoy ya hay una para ese tema, es la más nueva y se queda.
+        Repetirlo no hace nada. Quien llama comprueba que [de_antes] no es un
+        aparato registrado."""
+        if not device_id or de_antes == device_id or \
+                not ES_UN_ID_DE_ANTES(de_antes or ''):
+            return 0
+        n = 0
+        conn = self._open_conn()
+        try:
+            for tabla in ('beat_grid_corrections', 'community_vote_sources'):
+                movidas = conn.execute(
+                    f'UPDATE OR IGNORE {tabla} SET device_id = ? '
+                    'WHERE device_id = ?', (device_id, de_antes)).rowcount
+                conn.execute(f'DELETE FROM {tabla} WHERE device_id = ?',
+                             (de_antes,))
+                if tabla == 'beat_grid_corrections':
+                    n = movidas
+            conn.commit()
+        finally:
+            conn.close()
+        return n
 
     def get_community_beat_grid(self, fingerprint: str) -> Dict:
         """La corrección de rejilla de la comunidad, SOLO si la comparten

@@ -2888,6 +2888,18 @@ def _borrar_la_cuenta(user_id: str, aparatos: List[str],
 class BorrarMisDatos(BaseModel):
     device_id: str
     confirmar: bool = False
+    # El otro id con el que la app mandaba las rejillas hasta la 2.11.0, si
+    # aún no se han pasado al de hoy (`AnalysisDB.mudar_el_id_de_antes`).
+    id_de_antes: Optional[str] = None
+
+
+def _su_id_de_antes(conn: sqlite3.Connection, viejo: Optional[str]) -> List[str]:
+    """[viejo] si es de verdad un id de los de antes y no el de un aparato
+    registrado, que se borra con SU token."""
+    from database import ES_UN_ID_DE_ANTES
+    if not viejo or not ES_UN_ID_DE_ANTES(viejo):
+        return []
+    return [] if _get_user_id_for_device(conn, viejo) else [viejo]
 
 
 @sync_router.post("/borrar-mis-datos")
@@ -2924,7 +2936,8 @@ def sync_borrar_mis_datos(b: BorrarMisDatos, request: Request):
     memoria: Dict[str, int] = {}
     if al_borrar_aparatos is not None:
         try:
-            memoria = al_borrar_aparatos(aparatos) or {}
+            memoria = al_borrar_aparatos(
+                aparatos + _su_id_de_antes(conn, b.id_de_antes)) or {}
         except Exception as e:  # noqa: BLE001 - las lápidas ya están
             # Lo de sync.db y las lápidas ya están: lo que falte de la memoria
             # lo termina la pasada del arranque (main.py), que repasa los

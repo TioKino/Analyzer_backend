@@ -683,6 +683,8 @@ class LibraryUpdatesRequest(BaseModel):
     fingerprints: List[str]
     since: Optional[str] = None       # ISO-8601; None = sin filtro temporal
     device_id: Optional[str] = None   # el propio: se EXCLUYE del conteo
+    # El otro id que tuvo la app hasta la 2.11.0 (`mudar_el_id_de_antes`).
+    id_de_antes: Optional[str] = None
 
 
 @community_router.post("/community/library-updates")
@@ -695,16 +697,31 @@ def get_library_updates(req: LibraryUpdatesRequest):
     desde la ultima vez. Es el motivo para volver a abrir la app y el
     diferenciador frente a Rekordbox.
 
-    El propio `device_id` se excluye: contar las aportaciones del usuario como
-    "mejoras de la comunidad" seria mentira y quemaria el mensaje.
+    La cuenta del propio `device_id` se excluye: contar las aportaciones del
+    usuario como "mejoras de la comunidad" seria mentira y quemaria el mensaje.
+
+    Con `id_de_antes` pasa antes sus rejillas al id de hoy y lo confirma
+    (`mudado`): la app deja de mandarlo.
 
     Devuelve {tracks_updated, by_type, examples}. Best-effort: {} si falla."""
+    mudado = False
     try:
-        return db.get_community_updates_for_library(
+        if (req.id_de_antes and req.device_id
+                and _device_is_registered(req.id_de_antes) is False):
+            n = db.mudar_el_id_de_antes(req.id_de_antes, req.device_id)
+            mudado = True
+            if n:
+                logger.info(f"[Community] {n} rejillas del id de antes de "
+                            f"{req.device_id[:8]}… pasadas al suyo")
+    except Exception as e:
+        logger.error(f"[Community] Error mudando el id de antes: {e}")
+    try:
+        r = db.get_community_updates_for_library(
             req.fingerprints[:MAX_HUELLAS_POR_PETICION],
             since=req.since,
             exclude_device_id=req.device_id,
         )
     except Exception as e:
         logger.error(f"[Community] Error library-updates: {e}")
-        return {}
+        r = {}
+    return {**r, "mudado": True} if mudado else r
