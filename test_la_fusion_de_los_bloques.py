@@ -261,6 +261,21 @@ def test_una_carpeta_sin_madre_pasa_a_la_raiz():
         [("hija", None)]
 
 
+@pytest.mark.parametrize("orden", [("a", "b", "c"), ("c", "b", "a")])
+def test_solo_sube_a_la_raiz_la_que_ha_perdido_a_su_madre(orden):
+    """El otro aparato creó «2026» dentro de «Techno» y «Peak» dentro de
+    «2026»; aquí se borró «Techno». «Peak» sigue dentro de «2026», vaya
+    delante o detrás en la lista (al reordenar, las hijas pueden ir primero).
+    Hasta el 2026-12-31, si iba delante, subía a la raíz con ella."""
+    techno = carpeta("a", "Techno")
+    nuevas = {"a": techno, "b": carpeta("b", "2026", madre="a"),
+              "c": carpeta("c", "Peak", madre="b")}
+    r = fusionar("all_folders", carpetas(techno), carpetas(),
+                 carpetas(*(nuevas[k] for k in orden)))
+    assert {c["id"]: c.get("parentId") for c in r["folders"]} == \
+        {"b": None, "c": "b"}
+
+
 def test_dos_carpetas_metidas_una_en_la_otra_no_desaparecen():
     base = carpetas(carpeta("a"), carpeta("b"))
     r = fusionar("all_folders", base,

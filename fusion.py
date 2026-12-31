@@ -421,16 +421,18 @@ def _carpetas(base, nuestro, suyo, quitable):
 
     # Una carpeta que no llega a la raíz no se ve en ningún sitio: la nueva
     # dentro de otra que el otro aparato borró, o dos metidas cada una dentro
-    # de la otra (una en cada aparato). Pasa a la raíz.
+    # de la otra (una en cada aparato). Pasa a la raíz la de ARRIBA, la que ha
+    # perdido a su madre: lo que cuelga de ella sigue colgando.
     for k in list(vivos):
         paso, vistas = k, set()
         while vivos[paso].get("parentId") is not None:
             vistas.add(paso)
-            paso = vivos[paso]["parentId"]
-            if paso not in vivos or paso in vistas:
-                vivos[k] = {c: v for c, v in vivos[k].items()
-                            if c != "parentId"}
+            madre = vivos[paso]["parentId"]
+            if madre not in vivos or madre in vistas:
+                vivos[paso] = {c: v for c, v in vivos[paso].items()
+                               if c != "parentId"}
                 break
+            paso = madre
 
     bt, nt, st = (_del_mapa(x, "track_folders") for x in (base, nuestro, suyo))
     temas = {}
