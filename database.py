@@ -218,6 +218,10 @@ def _reparto(votos_por_cuenta):
 # uno basta (ver `lo_importado_de`).
 MIN_CUENTAS_CAMBIO_MANUAL = 3
 
+# El otro id de aparato de la app hasta la 2.11.0 (ver `mudar_el_id_de_antes`):
+# 32 cifras hexadecimales. El del sync empieza por `dja_`.
+ES_UN_ID_DE_ANTES = re.compile(r'[0-9a-f]{32}').fullmatch
+
 # Dos correcciones de rejilla son «la misma» si el BPM final difiere menos de
 # esto y la fase menos de esto otro. Los controles de la app van de 0,01 BPM y
 # de 2 ms, así que dos DJs que cuadran el mismo tema caen dentro.
@@ -226,16 +230,70 @@ _TOL_FASE_REJILLA = 0.005
 
 
 def _coinciden_rejillas(a, b):
-    """¿Dicen lo mismo dos correcciones `(ajuste, fase, bpm_original)`?
+    """¿Dicen lo mismo dos correcciones `(ajuste, fase, bpm_original,
+    primer_beat)`?
 
     El ajuste es un DELTA sobre el BPM que cada uno tenía, y dos DJs pueden
     partir de BPMs distintos, así que se compara el BPM FINAL cuando los dos lo
-    saben. Si alguno no trae el original, solo queda comparar los deltas."""
+    saben. Si alguno no trae el original, solo queda comparar los deltas.
+
+    Con la fase pasa lo mismo: cuenta desde el ancla de SU análisis, y la
+    misma rejilla sobre dos anclas son dos fases. Lo que se puede comparar es
+    en qué segundo cae un beat (`primer_beat`, desde el 2026-12-30), y a un
+    número entero de beats es la misma rejilla. Quien no lo manda (una app de
+    antes) solo se compara con los que tampoco."""
     if a[2] > 0 and b[2] > 0:
         bpm_iguales = abs((a[2] + a[0]) - (b[2] + b[0])) <= _TOL_BPM_REJILLA
     else:
         bpm_iguales = abs(a[0] - b[0]) <= _TOL_BPM_REJILLA
-    return bpm_iguales and abs(a[1] - b[1]) <= _TOL_FASE_REJILLA
+    if not bpm_iguales:
+        return False
+    if (a[3] is None) != (b[3] is None):
+        return False
+    if a[3] is None:
+        return abs(a[1] - b[1]) <= _TOL_FASE_REJILLA
+    beat = 60.0 / (a[2] + a[0])
+    return abs(_al_beat_mas_cercano(b[3] - a[3], beat)) <= _TOL_FASE_REJILLA
+
+
+def _al_beat_mas_cercano(segundos, beat):
+    """[segundos] quitándole los beats enteros: entre −medio y +medio."""
+    return segundos - beat * round(segundos / beat)
+
+
+def _la_rejilla_de(grupo):
+    """La media de un grupo que coincide, lista para la respuesta.
+
+    `bpm` y `first_beat` son el tempo y el segundo de verdad, que valen sobre
+    cualquier análisis. `bpm_adjust` y `beat_offset` cuentan desde el análisis
+    de cada uno y son lo único que saben leer las apps de antes: si entre ellos
+    no coinciden, su media no es la rejilla de nadie y van a cero, que esas
+    apps no aplican."""
+    n = len(grupo)
+
+    def media(i):
+        return sum(g[i] for g in grupo) / n
+
+    r = {
+        'bpm_adjust': round(media(0), 4),
+        'beat_offset': round(media(1), 6),
+        'contributors': n,
+        'validated': True,
+        'original_bpm': round(media(2), 2),
+    }
+    if grupo[0][3] is None:
+        return r
+    bpm = sum(g[2] + g[0] for g in grupo) / n
+    beat = 60.0 / bpm
+    aqui = grupo[0][3]
+    primero = aqui + sum(
+        _al_beat_mas_cercano(g[3] - aqui, beat) for g in grupo) / n
+    r['bpm'] = round(bpm, 4)
+    r['first_beat'] = round(primero % beat, 6)
+    if any(abs(g[0] - grupo[0][0]) > _TOL_BPM_REJILLA
+           or abs(g[1] - grupo[0][1]) > _TOL_FASE_REJILLA for g in grupo):
+        r['bpm_adjust'] = r['beat_offset'] = 0.0
+    return r
 
 
 def _grupo_que_coincide(correcciones):
@@ -351,7 +409,7 @@ class AnalysisDB:
 
         ANTES era UNA conexion compartida (`self._conn`) con
         check_same_thread=False. Funcionaba solo porque todos sus usuarios
-        (community cues, search, search_collective_db) viven en el event loop
+        (community cues, search) viven en el event loop
         async, que los serializa. Pero el flag silencia el guard de sqlite3:
         el dia que alguien moviera un endpoint que usa `db.conn` a un
         threadpool (como ya hace /analyze con `analyze_audio`), o llamara a
@@ -617,9 +675,11 @@ class AnalysisDB:
         # SIN created_at/updated_at (el CREATE IF NOT EXISTS no altera tablas
         # ya existentes). El INSERT de save_beat_grid_correction referencia
         # ambas columnas -> 500 "no column named created_at". ALTER idempotente.
-        for _bg_col in ('created_at', 'updated_at'):
+        # `first_beat` (2026-12-30): en qué segundo del audio cae un beat de la
+        # rejilla corregida. NULL en lo de antes.
+        for _bg_col in ('created_at TEXT', 'updated_at TEXT', 'first_beat REAL'):
             try:
-                conn.execute(f'ALTER TABLE beat_grid_corrections ADD COLUMN {_bg_col} TEXT')
+                conn.execute(f'ALTER TABLE beat_grid_corrections ADD COLUMN {_bg_col}')
             except sqlite3.OperationalError:
                 pass  # Ya existe
 
@@ -1137,16 +1197,6 @@ class AnalysisDB:
     def _rows_to_list(self, rows) -> List[Dict]:
         return [self._row_to_dict(row) for row in rows if row]
 
-    def get_track_by_filename(self, filename):
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute('SELECT * FROM tracks WHERE filename = ?', (filename,))
-            result = c.fetchone()
-            return result
-        finally:
-            conn.close()
-
     def get_track_by_id(self, track_id: str) -> Optional[Dict]:
         conn = self._open_conn()
         try:
@@ -1168,6 +1218,43 @@ class AnalysisDB:
             c.execute('SELECT * FROM tracks WHERE fingerprint = ? OR id = ?', (fingerprint, fingerprint))
             result = c.fetchone()
             return self._row_to_dict(result)
+        finally:
+            conn.close()
+
+    def poner_identidad(self, fingerprint: str, campos: Dict) -> bool:
+        """Pone a la fila de ese audio QUIÉN es (artista, título, álbum, sello,
+        año, ISRC, género, portada) sin tocar lo que se midió de él. Los campos
+        que no vienen se quedan como están. En una transacción: la fila se lee
+        y se escribe sin que otro la cambie entre medias."""
+        if not fingerprint or not campos:
+            return False
+        conn = self._open_conn()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            fila = None
+            for columna in ('fingerprint', 'id'):
+                fila = conn.execute(
+                    f'SELECT id, analysis_json FROM tracks WHERE {columna} = ?',
+                    (fingerprint,)).fetchone()
+                if fila:
+                    break
+            if not fila:
+                conn.rollback()
+                return False
+            try:
+                datos = json.loads(fila['analysis_json'] or '{}')
+            except ValueError:
+                datos = {}
+            datos.update(campos)
+            valores = {c: campos[c] for c in ('artist', 'title', 'genre', 'isrc')
+                       if c in campos}
+            valores['year'] = _anio_del_analisis(datos)
+            valores['analysis_json'] = json.dumps(datos)
+            conn.execute(
+                f"UPDATE tracks SET {', '.join(f'{c} = ?' for c in valores)} "
+                "WHERE id = ?", (*valores.values(), fila['id']))
+            conn.commit()
+            return True
         finally:
             conn.close()
 
@@ -1350,7 +1437,7 @@ class AnalysisDB:
         """
         from acoustic_fingerprint import (
             MATCH_THRESHOLD, decode_raw, decode_raw_np, hamming_distance,
-            huella_que_no_dice_nada,
+            huella_que_no_dice_nada, las_que_pueden_ser,
         )
         if not raw_ints:
             return None
@@ -1378,36 +1465,38 @@ class AnalysisDB:
                     'SELECT chromaprint, acoustic_id FROM tracks '
                     'WHERE chromaprint IS NOT NULL AND acoustic_id IS NOT NULL'
                 )
-            rows = c.fetchall()
+            # La query se convierte UNA vez, y las candidatas llegan ya como
+            # arrays: construirlas desde una lista era el 97 % del coste.
+            query = raw_ints
+            try:
+                import numpy as _np
+                query = _np.asarray(raw_ints, dtype=_np.uint32)
+            except Exception:
+                pass
+
+            best_id, best_dist = None, MATCH_THRESHOLD
+            while True:
+                # Por tandas: las huellas de todos los de esa duración son
+                # decenas de MB.
+                filas = c.fetchmany(500)
+                if not filas:
+                    return best_id
+                tanda = []
+                for fila in filas:
+                    cand = decode_raw_np(fila['chromaprint'])
+                    if cand is None:
+                        cand = decode_raw(fila['chromaprint'])
+                    if cand is not None and len(cand):
+                        tanda.append((cand, fila['acoustic_id']))
+                for k in las_que_pueden_ser(query, [t[0] for t in tanda]):
+                    cand, aid = tanda[k]
+                    if huella_que_no_dice_nada(cand):
+                        continue
+                    d = hamming_distance(query, cand)
+                    if d < best_dist:
+                        best_dist, best_id = d, aid
         finally:
             conn.close()
-
-        # Camino caliente: se compara `raw_ints` contra CADA candidato de
-        # duracion similar. Convertimos la consulta a ndarray UNA vez (no una
-        # por candidato) y decodificamos cada candidato directo a ndarray, para
-        # no pagar una conversion lista->array por comparacion. Con numpy
-        # ausente, decode_raw_np devuelve None y caemos al camino de listas.
-        query = raw_ints
-        try:
-            import numpy as _np
-
-            query = _np.asarray(raw_ints, dtype=_np.uint32)
-        except Exception:  # noqa: BLE001 - sin numpy seguimos con listas
-            pass
-
-        best_id, best_dist = None, MATCH_THRESHOLD
-        for row in rows:
-            cand = decode_raw_np(row['chromaprint'])
-            if cand is None:
-                cand = decode_raw(row['chromaprint'])
-            if cand is None or len(cand) == 0:
-                continue
-            if huella_que_no_dice_nada(cand):
-                continue
-            d = hamming_distance(query, cand)
-            if d < best_dist:
-                best_dist, best_id = d, row['acoustic_id']
-        return best_id
 
     def resolve_acoustic_cluster(self, raw_ints, duration=None):
         """Devuelve el `acoustic_id` (cluster acustico) de un fingerprint.
@@ -1434,20 +1523,9 @@ class AnalysisDB:
         """
         if not fingerprint:
             return fingerprint
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute(
-                'SELECT acoustic_id FROM tracks WHERE fingerprint = ? OR id = ? '
-                'LIMIT 1',
-                (fingerprint, fingerprint),
-            )
-            row = c.fetchone()
-            if row and row['acoustic_id']:
-                return row['acoustic_id']
-            return fingerprint
-        finally:
-            conn.close()
+        # La misma regla que el lote: con dos filas del mismo audio y el grupo
+        # en una sola, preguntar de una en una daba a veces la otra clave.
+        return self.canonical_community_keys([fingerprint])[fingerprint]
 
     def _tracks_por_huella_o_id(self, c, columnas: str, fps: List[str],
                                 extra: str = ''):
@@ -2147,13 +2225,13 @@ class AnalysisDB:
         natural a pagar aunque abra una vez al mes. Diez que abrieron y se
         fueron no valen nada. Esta metrica separa a unos de otros.
 
-        Suma los tracks de los eventos `import_completed` por device. El props
-        es JSON: desktop manda {'ok': N, ...} y movil {'total': N, ...}, asi
-        que se aceptan ambas claves.
+        Suma los tracks de los eventos `import_completed` por device: los que
+        ENTRARON (`embudo.temas_que_entraron`, la misma regla del embudo).
 
         Devuelve devices_with_imports, total_tracks, median/max por device y
         `buckets` (cuantos superan 100 / 500 / 1000 tracks). Best-effort: {}
         si la tabla no existe."""
+        import embudo as _embudo
         conn = self._open_conn()
         try:
             c = conn.cursor()
@@ -2167,10 +2245,7 @@ class AnalysisDB:
                 raw = row['props']
                 if raw:
                     try:
-                        data = json.loads(raw)
-                        # desktop: 'ok' (los que entraron de verdad).
-                        # movil: 'total' (ficheros del import).
-                        n = int(data.get('ok') or data.get('total') or 0)
+                        n = _embudo.temas_que_entraron(json.loads(raw))
                     except (ValueError, TypeError, AttributeError):
                         n = 0
                 if n > 0:
@@ -2210,16 +2285,22 @@ class AnalysisDB:
                                           max_examples=5):
         """MEMORIA COLECTIVA — que gano MI biblioteca desde `since`.
 
-        Dada la lista de fingerprints del usuario, cuenta cuantos de SUS tracks
-        recibieron aportaciones de OTROS DJs (cues, beat-grid, correcciones,
-        notas, ratings) despues de `since`. Es el gancho de retencion: da un
-        motivo real para volver a abrir la app ("12 temas tuyos mejoraron"), y
-        es el diferenciador frente a Rekordbox (alli el trabajo de otro DJ no
-        te llega nunca).
+        Dada la lista de fingerprints del usuario, cuenta en cuantos de SUS
+        tracks hay algo NUEVO de OTROS DJs desde `since` que el puede VER al
+        abrirlos. Es el gancho de retencion: da un motivo real para volver a
+        abrir la app ("12 temas tuyos mejoraron"), y es el diferenciador frente
+        a Rekordbox (alli el trabajo de otro DJ no te llega nunca).
 
-        `exclude_device_id`: NO contar lo que aporto el propio usuario — si no,
-        el aviso diria "tu biblioteca mejoro" por sus propios cues, que es
-        mentira y quema la confianza en el mensaje.
+        Lo que se ve (desde el 2026-12-31; contaba cualquier fila, y el aviso
+        mandaba a temas en los que no habia nada nuevo): los cues, cuando dos
+        cuentas coinciden y hay zona; la rejilla y las correcciones, cuando
+        coinciden tres, que es cuando llegan a los demas; las notas y las
+        estrellas, desde la primera.
+
+        `exclude_device_id`: NO contar lo que aporto el propio usuario, desde
+        CUALQUIERA de sus aparatos — si no, el aviso diria "tu biblioteca
+        mejoro" por los cues que puso ayer en el ordenador, que es mentira y
+        quema la confianza en el mensaje.
 
         Claves de lectura: cada fingerprint se busca bajo (a) su clave de
         CLUSTER acustico (donde se re-key-ean correcciones/beat-grid/notas/
@@ -2244,69 +2325,88 @@ class AnalysisDB:
             owner.setdefault(f, f)
             owner.setdefault(canon.get(f, f), f)
 
+        mios = self._aparatos(exclude_device_id)
         conn = self._open_conn()
         try:
             c = conn.cursor()
+
+            def por_lotes(claves, sql, extra=()):
+                claves = list(claves)
+                for i in range(0, len(claves), 900):
+                    lote = claves[i:i + 900]
+                    yield from c.execute(
+                        sql.format(claves=','.join('?' * len(lote))),
+                        [*lote, *extra]).fetchall()
+
             aids = {v for k, v in canon.items() if v != k}
-            if aids:
-                ph = ','.join('?' * len(aids))
-                c.execute(
-                    f'SELECT fingerprint, id, acoustic_id FROM tracks '
-                    f'WHERE acoustic_id IN ({ph})',
-                    list(aids),
-                )
-                # aid -> mi fp (el primero que lo reclame; un cluster solo puede
-                # corresponder a un track mio a efectos de conteo).
-                aid_owner = {}
-                for f in fps:
-                    a = canon.get(f)
-                    if a and a != f:
-                        aid_owner.setdefault(a, f)
-                for row in c.fetchall():
-                    mine = aid_owner.get(row['acoustic_id'])
-                    if not mine:
-                        continue
-                    if row['fingerprint']:
-                        owner.setdefault(row['fingerprint'], mine)
-                    if row['id']:
-                        owner.setdefault(row['id'], mine)
+            # aid -> mi fp (el primero que lo reclame; un cluster solo puede
+            # corresponder a un track mio a efectos de conteo).
+            aid_owner = {}
+            for f in fps:
+                a = canon.get(f)
+                if a and a != f:
+                    aid_owner.setdefault(a, f)
+            for row in por_lotes(
+                    aids, 'SELECT fingerprint, id, acoustic_id FROM tracks '
+                          'WHERE acoustic_id IN ({claves})'):
+                mine = aid_owner.get(row['acoustic_id'])
+                if not mine:
+                    continue
+                if row['fingerprint']:
+                    owner.setdefault(row['fingerprint'], mine)
+                if row['id']:
+                    owner.setdefault(row['id'], mine)
 
-            keys = list(owner.keys())
-            if not keys:
-                return {'tracks_updated': 0, 'by_type': {}, 'examples': []}
-            ph = ','.join('?' * len(keys))
-
-            # (3) una consulta por tabla. Cada una aporta (fingerprint, tipo).
-            #     `since` y `exclude_device_id` se aplican como filtros extra.
+            # (3) una consulta por tabla: en cuales hay algo nuevo de otro.
+            filtros, extra = '', []
+            if since:
+                filtros += ' AND {cuando} > ?'
+                extra.append(since)
+            if mios:
+                filtros += (' AND (device_id IS NULL OR device_id NOT IN ('
+                            + ','.join('?' * len(mios)) + '))')
+                extra.extend(mios)
+            a_la_vista = (' AND (SELECT COUNT(*) FROM community_note_denuncias '
+                          'd WHERE d.note_id = community_notes.id) < '
+                          f'{NOTA_OCULTA_CON_DENUNCIAS}')
             sources = [
-                ('cues', 'community_cues', 'fingerprint', 'created_at', 'device_id'),
-                ('beat_grid', 'beat_grid_corrections', 'fingerprint', 'created_at', 'device_id'),
-                ('notes', 'community_notes', 'fingerprint', 'created_at', 'device_id'),
-                ('ratings', 'track_ratings', 'fingerprint', 'rated_at', 'device_id'),
-                ('corrections', 'corrections', 'fingerprint', 'corrected_at', None),
+                ('cues', 'community_cues', 'created_at', ''),
+                ('beat_grid', 'beat_grid_corrections',
+                 'COALESCE(updated_at, created_at)', ''),
+                ('notes', 'community_notes', 'created_at', a_la_vista),
+                ('ratings', 'track_ratings', 'rated_at', ''),
+                ('corrections', 'corrections', 'corrected_at', ''),
+                ('corrections', 'community_overrides', 'created_at', ''),
             ]
-            by_type = {}
-            touched = set()
-            for label, table, fp_col, ts_col, dev_col in sources:
-                sql = (f'SELECT DISTINCT {fp_col} AS fp FROM {table} '
-                       f'WHERE {fp_col} IN ({ph})')
-                params = list(keys)
-                if since:
-                    sql += f' AND {ts_col} > ?'
-                    params.append(since)
-                if exclude_device_id and dev_col:
-                    sql += f' AND ({dev_col} IS NULL OR {dev_col} != ?)'
-                    params.append(exclude_device_id)
+            con_algo = {}
+            for label, table, cuando, ademas in sources:
+                sql = (f'SELECT DISTINCT fingerprint AS fp FROM {table} '
+                       'WHERE fingerprint IN ({claves})'
+                       + filtros.replace('{cuando}', cuando) + ademas)
                 try:
-                    c.execute(sql, params)
+                    hits = {owner[r['fp']]
+                            for r in por_lotes(owner, sql, extra)}
                 except sqlite3.OperationalError:
                     continue  # tabla/columna ausente en BDs viejas: se salta
-                hits = {owner[r['fp']] for r in c.fetchall() if r['fp'] in owner}
                 if hits:
-                    by_type[label] = len(hits)
-                    touched |= hits
+                    con_algo.setdefault(label, set()).update(hits)
 
-            # (4) ejemplos legibles (artist - title) para el mensaje de la UI.
+            # (4) y de esos, los que se ven.
+            if 'cues' in con_algo:
+                con_algo['cues'] = self._los_que_tienen_zona(
+                    con_algo['cues'], owner, por_lotes)
+            if 'beat_grid' in con_algo:
+                con_algo['beat_grid'] = set(
+                    self.get_community_beat_grids(con_algo['beat_grid']))
+            if 'corrections' in con_algo:
+                con_algo['corrections'] = {
+                    f for f in con_algo['corrections']
+                    if self._hay_correccion_de_todos(f)}
+
+            by_type = {k: len(v) for k, v in con_algo.items() if v}
+            touched = set().union(*con_algo.values()) if con_algo else set()
+
+            # (5) ejemplos legibles (artist - title) para el mensaje de la UI.
             examples = []
             if touched:
                 sample = list(touched)[:max_examples]
@@ -2335,6 +2435,30 @@ class AnalysisDB:
             return {}
         finally:
             conn.close()
+
+    def _los_que_tienen_zona(self, fps, owner, por_lotes) -> set:
+        """De [fps], los que tienen una zona de cues: es lo que se ve de los
+        cues de otros (dos cuentas que coinciden)."""
+        from community_cues_endpoint import _CUES_COLUMNS, aggregate_cues_into_zones
+        por_tema: Dict[str, list] = {}
+        for r in por_lotes(
+                [k for k, f in owner.items() if f in fps],
+                f'SELECT {_CUES_COLUMNS} FROM community_cues '
+                'WHERE fingerprint IN ({claves})'):
+            por_tema.setdefault(owner[r['fingerprint']], []).append(r)
+        cuentas = self.cuentas_de_votantes(
+            r['device_id'] for filas in por_tema.values() for r in filas)
+        return {f for f, filas in por_tema.items()
+                if aggregate_cues_into_zones(filas, 0, cuentas)}
+
+    def _hay_correccion_de_todos(self, fingerprint: str) -> bool:
+        """¿Coinciden tres cuentas en algún campo de este tema?"""
+        if any(votos >= MIN_CUENTAS_CAMBIO_MANUAL
+               for _, votos in self.get_all_consensus(fingerprint).values()):
+            return True
+        return any(self.get_community_consensus(fingerprint, campo)
+                   for campo in ('genre', 'subgenre', 'track_type', 'key',
+                                 'camelot', 'year'))
 
     def cluster_identities(self, acoustic_id):
         """(artist, title) de las copias del cluster que tienen AMBOS campos no
@@ -2597,11 +2721,6 @@ class AnalysisDB:
             return valor, votos
         return None, 0
 
-    def get_collective_genre(self, fingerprint):
-        """Legacy: usa get_consensus con minimo 3 votos."""
-        value, count = self.get_consensus(fingerprint, 'genre', min_votes=3)
-        return value
-
     def get_all_consensus(self, fingerprint):
         """
         Obtiene consenso para todos los campos de un track.
@@ -2642,219 +2761,11 @@ class AnalysisDB:
 
     # ==================== BUSQUEDAS ====================
 
-    def search_by_artist_title(self, artist: str, title: str):
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            artist_pattern = f"%{artist.lower()}%"
-            title_pattern = f"%{title.lower()}%"
-
-            c.execute('''
-                SELECT * FROM tracks
-                WHERE LOWER(artist) LIKE ? AND LOWER(title) LIKE ?
-                ORDER BY analyzed_at DESC
-                LIMIT 10
-            ''', (artist_pattern, title_pattern))
-
-            results = c.fetchall()
-            return results
-        finally:
-            conn.close()
-
-    def search_by_artist(self, artist: str, limit: int = 50) -> List[Dict]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            c.execute('''
-                SELECT * FROM tracks
-                WHERE artist LIKE ? COLLATE NOCASE
-                ORDER BY artist, title
-                LIMIT ?
-            ''', (f'%{artist}%', limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
-
-    def search_by_genre(self, genre: str, limit: int = 100) -> List[Dict]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            c.execute('''
-                SELECT * FROM tracks
-                WHERE genre LIKE ? COLLATE NOCASE
-                ORDER BY energy_dj DESC, bpm
-                LIMIT ?
-            ''', (f'%{genre}%', limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
-
-    def search_by_bpm_range(self, min_bpm: float, max_bpm: float, limit: int = 100) -> List[Dict]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            c.execute('''
-                SELECT * FROM tracks
-                WHERE bpm BETWEEN ? AND ?
-                ORDER BY bpm
-                LIMIT ?
-            ''', (min_bpm, max_bpm, limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
-
-    def search_by_energy(self, min_energy: int, max_energy: int = 10, limit: int = 100) -> List[Dict]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            c.execute('''
-                SELECT * FROM tracks
-                WHERE energy_dj BETWEEN ? AND ?
-                ORDER BY energy_dj DESC, bpm
-                LIMIT ?
-            ''', (min_energy, max_energy, limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
-
-    def search_by_key(self, key: str, limit: int = 100) -> List[Dict]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            c.execute('''
-                SELECT * FROM tracks
-                WHERE key = ? COLLATE NOCASE OR camelot = ? COLLATE NOCASE
-                ORDER BY bpm, energy_dj
-                LIMIT ?
-            ''', (key, key, limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
-
-    def search_compatible_keys(self, camelot: str, limit: int = 50) -> List[Dict]:
-        if not camelot or len(camelot) < 2:
-            return []
-
-        try:
-            number = int(camelot[:-1])
-            letter = camelot[-1].upper()
-        except (ValueError, IndexError):
-            return []
-
-        compatible = [camelot]
-        prev_num = 12 if number == 1 else number - 1
-        next_num = 1 if number == 12 else number + 1
-        compatible.append(f'{prev_num}{letter}')
-        compatible.append(f'{next_num}{letter}')
-        other_letter = 'B' if letter == 'A' else 'A'
-        compatible.append(f'{number}{other_letter}')
-
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            placeholders = ','.join(['?' for _ in compatible])
-            c.execute(f'''
-                SELECT * FROM tracks
-                WHERE camelot IN ({placeholders})
-                ORDER BY CASE camelot WHEN ? THEN 0 ELSE 1 END, energy_dj DESC
-                LIMIT ?
-            ''', (*compatible, camelot, limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
-
-    def search_by_track_type(self, track_type: str, limit: int = 100) -> List[Dict]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            c.execute('''
-                SELECT * FROM tracks
-                WHERE track_type LIKE ? COLLATE NOCASE
-                ORDER BY energy_dj, bpm
-                LIMIT ?
-            ''', (f'%{track_type}%', limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
-
     # Columnas validas para busquedas - whitelist de seguridad
     _VALID_COLUMNS = frozenset({
         'artist', 'genre', 'bpm', 'energy_dj', 'key', 'camelot', 'track_type',
         'title', 'filename', 'duration', 'fingerprint'
     })
-
-    def search_advanced(self, artist=None, genre=None, min_bpm=None, max_bpm=None,
-                       min_energy=None, max_energy=None, key=None, track_type=None, limit=100):
-        """Busqueda avanzada con multiples filtros.
-        SEGURIDAD: Las condiciones WHERE usan columnas hardcoded (no de user input).
-        Los valores siempre van por parametros '?' (nunca interpolados)."""
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            conditions = []
-            params = []
-
-            if artist:
-                conditions.append('artist LIKE ? COLLATE NOCASE')
-                params.append(f'%{artist}%')
-            if genre:
-                conditions.append('genre LIKE ? COLLATE NOCASE')
-                params.append(f'%{genre}%')
-            if min_bpm is not None:
-                conditions.append('bpm >= ?')
-                params.append(min_bpm)
-            if max_bpm is not None:
-                conditions.append('bpm <= ?')
-                params.append(max_bpm)
-            if min_energy is not None:
-                conditions.append('energy_dj >= ?')
-                params.append(min_energy)
-            if max_energy is not None:
-                conditions.append('energy_dj <= ?')
-                params.append(max_energy)
-            if key:
-                conditions.append('(key = ? COLLATE NOCASE OR camelot = ? COLLATE NOCASE)')
-                params.extend([key, key])
-            if track_type:
-                conditions.append('track_type LIKE ? COLLATE NOCASE')
-                params.append(f'%{track_type}%')
-
-            where_clause = ' AND '.join(conditions) if conditions else '1=1'
-
-            c.execute(f'''
-                SELECT * FROM tracks
-                WHERE {where_clause}
-                ORDER BY energy_dj DESC, bpm
-                LIMIT ?
-            ''', (*params, limit))
-
-            results = c.fetchall()
-            return self._rows_to_list(results)
-        finally:
-            conn.close()
 
     def get_all_tracks(self, limit: int = 1000) -> List[Dict]:
         conn = self._open_conn()
@@ -2863,94 +2774,6 @@ class AnalysisDB:
             c.execute('SELECT * FROM tracks ORDER BY analyzed_at DESC LIMIT ?', (limit,))
             results = c.fetchall()
             return self._rows_to_list(results)
-        finally:
-            conn.close()
-
-    def get_unique_artists(self) -> List[str]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute('''
-                SELECT DISTINCT artist FROM tracks
-                WHERE artist IS NOT NULL AND artist != ''
-                ORDER BY artist COLLATE NOCASE
-            ''')
-            results = [row['artist'] for row in c.fetchall()]
-            return results
-        finally:
-            conn.close()
-
-    def get_unique_genres(self) -> List[str]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute('''
-                SELECT DISTINCT genre FROM tracks
-                WHERE genre IS NOT NULL AND genre != ''
-                ORDER BY genre COLLATE NOCASE
-            ''')
-            results = [row['genre'] for row in c.fetchall()]
-            return results
-        finally:
-            conn.close()
-
-    def get_stats(self) -> Dict:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-
-            c.execute('SELECT COUNT(*) AS n FROM tracks')
-            total_tracks = c.fetchone()['n']
-
-            c.execute('SELECT COUNT(DISTINCT artist) AS n FROM tracks WHERE artist IS NOT NULL')
-            unique_artists = c.fetchone()['n']
-
-            c.execute('SELECT COUNT(DISTINCT genre) AS n FROM tracks WHERE genre IS NOT NULL')
-            unique_genres = c.fetchone()['n']
-
-            c.execute('SELECT AVG(bpm) AS v FROM tracks')
-            avg_bpm = c.fetchone()['v'] or 0
-
-            c.execute('SELECT AVG(energy_dj) AS v FROM tracks')
-            avg_energy = c.fetchone()['v'] or 0
-
-            c.execute('SELECT SUM(duration) AS v FROM tracks')
-            total_duration = c.fetchone()['v'] or 0
-
-
-            return {
-                'total_tracks': total_tracks,
-                'unique_artists': unique_artists,
-                'unique_genres': unique_genres,
-                'avg_bpm': round(avg_bpm, 1),
-                'avg_energy': round(avg_energy, 1),
-                'total_duration_hours': round(total_duration / 3600, 1)
-            }
-        finally:
-            conn.close()
-
-    def save_dj_note(self, track_id: str, note: str, fingerprint: Optional[str] = None):
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute('''
-                INSERT INTO dj_notes (track_id, fingerprint, note, created_at)
-                VALUES (?, ?, ?, ?)
-            ''', (track_id, fingerprint, note, datetime.now().isoformat()))
-            conn.commit()
-        finally:
-            conn.close()
-
-    def get_dj_notes(self, track_id: str) -> List[Dict]:
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute('''
-                SELECT note, created_at FROM dj_notes
-                WHERE track_id = ? ORDER BY created_at DESC
-            ''', (track_id,))
-            results = [{'note': row['note'], 'created_at': row['created_at']} for row in c.fetchall()]
-            return results
         finally:
             conn.close()
 
@@ -2965,35 +2788,35 @@ class AnalysisDB:
         finally:
             conn.close()
 
-    def delete_track_by_filename(self, filename: str) -> bool:
-        """Elimina un track por su filename para permitir reanalisis completo"""
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute('DELETE FROM tracks WHERE filename = ?', (filename,))
-            deleted = c.rowcount > 0
-            conn.commit()
-            return deleted
-        finally:
-            conn.close()
-
     # ==================== COMMUNITY NOTES ====================
 
     def save_community_note(self, fingerprint: str, device_id: str,
                             note_text: str, display_name: str = 'DJ',
                             note_type: str = 'general') -> int:
+        """Guarda la nota y devuelve su id.
+
+        Repetir la misma nota la deja como estaba, con su id, sus votos y sus
+        denuncias. Era un `INSERT OR REPLACE`, que borra la fila y crea otra:
+        una nota oculta por tres denuncias volvía a verse con solo reenviarla.
+        """
         from datetime import datetime
         fingerprint = self.canonical_community_key(fingerprint)
         conn = self._open_conn()
         try:
             c = conn.cursor()
             c.execute('''
-                INSERT OR REPLACE INTO community_notes
+                INSERT INTO community_notes
                 (fingerprint, device_id, display_name, note_text, note_type, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(fingerprint, device_id, note_text) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    note_type = excluded.note_type
             ''', (fingerprint, device_id, display_name, note_text, note_type,
                   datetime.utcnow().isoformat()))
-            note_id = c.lastrowid
+            note_id = c.execute(
+                'SELECT id FROM community_notes '
+                'WHERE fingerprint = ? AND device_id = ? AND note_text = ?',
+                (fingerprint, device_id, note_text)).fetchone()['id']
             conn.commit()
             return note_id
         finally:
@@ -3314,47 +3137,20 @@ class AnalysisDB:
                       (fingerprint,))
             row = c.fetchone()
             if row:
+                # «Lo tienen N DJs» son personas, no aparatos: el Mac, el PC y
+                # el móvil del mismo DJ son uno (hasta el 2026-12-27 eran tres).
+                aparatos = [r['device_id'] for r in c.execute(
+                    'SELECT device_id FROM track_analyzers WHERE fingerprint = ?',
+                    (fingerprint,))]
+                cuentas = self.cuentas_de_votantes(aparatos)
+                djs = len({cuentas.get(a, a) for a in aparatos})
                 return {
                     'analysis_count': row['analysis_count'],
-                    'dj_count': row['dj_count'],
+                    'dj_count': djs or row['dj_count'],
                     'avg_rating': round(row['avg_rating'] or 0, 1),
                     'total_ratings': row['total_ratings'] or 0,
                 }
             return {'analysis_count': 0, 'dj_count': 0, 'avg_rating': 0, 'total_ratings': 0}
-        finally:
-            conn.close()
-
-    def get_track_popularity_batch(self, fingerprints: List[str]) -> Dict[str, Dict]:
-        """Popularidad de varios fingerprints en UNA query (columna de libreria
-        del cliente desktop). Devuelve {fingerprint: {analysis_count, dj_count,
-        avg_rating, total_ratings}}. Los que no esten en la tabla NO aparecen
-        (el cliente asume 0). Acota a 500 por si el cliente no trocea."""
-        fps = [f for f in (fingerprints or []) if f][:500]
-        if not fps:
-            return {}
-        # Memoria colectiva por sonido: consultar por el cluster acustico, pero
-        # devolver keyed por el fingerprint ORIGINAL que mando el cliente.
-        canon = self.canonical_community_keys(fps)          # {orig -> cluster}
-        keys = list({canon[f] for f in fps})
-        placeholders = ','.join('?' * len(keys))
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute(
-                'SELECT fingerprint, analysis_count, dj_count, avg_rating, '
-                'total_ratings FROM track_popularity '
-                f'WHERE fingerprint IN ({placeholders})',
-                keys,
-            )
-            by_key: Dict[str, Dict] = {}
-            for row in c.fetchall():
-                by_key[row['fingerprint']] = {
-                    'analysis_count': row['analysis_count'] or 0,
-                    'dj_count': row['dj_count'] or 0,
-                    'avg_rating': round(row['avg_rating'] or 0, 1),
-                    'total_ratings': row['total_ratings'] or 0,
-                }
-            return {f: by_key[canon[f]] for f in fps if canon[f] in by_key}
         finally:
             conn.close()
 
@@ -5027,8 +4823,13 @@ class AnalysisDB:
 
     def submit_beat_grid_correction(self, fingerprint: str, device_id: str,
                                      bpm_adjust: float, beat_offset: float,
-                                     original_bpm: float):
-        """Guarda o actualiza la correccion de beat grid de un DJ"""
+                                     original_bpm: float,
+                                     first_beat: Optional[float] = None):
+        """Guarda o actualiza la correccion de beat grid de un DJ.
+
+        `first_beat`: el segundo del audio en el que cae un beat de esa
+        rejilla. Es lo único que se puede comparar con la de otro DJ (ver
+        `_coinciden_rejillas`)."""
         fingerprint = self.canonical_community_key(fingerprint)
         from datetime import datetime
         now = datetime.utcnow().isoformat()
@@ -5036,17 +4837,48 @@ class AnalysisDB:
         try:
             c = conn.cursor()
             c.execute('''
-                INSERT INTO beat_grid_corrections (fingerprint, device_id, bpm_adjust, beat_offset, original_bpm, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO beat_grid_corrections (fingerprint, device_id, bpm_adjust, beat_offset, original_bpm, first_beat, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(fingerprint, device_id) DO UPDATE SET
                     bpm_adjust = excluded.bpm_adjust,
                     beat_offset = excluded.beat_offset,
                     original_bpm = excluded.original_bpm,
+                    first_beat = excluded.first_beat,
                     updated_at = excluded.updated_at
-            ''', (fingerprint, device_id, bpm_adjust, beat_offset, original_bpm, now, now))
+            ''', (fingerprint, device_id, bpm_adjust, beat_offset, original_bpm,
+                  first_beat if original_bpm > 0 else None, now, now))
             conn.commit()
         finally:
             conn.close()
+
+    def mudar_el_id_de_antes(self, de_antes: str, device_id: str) -> int:
+        """Las rejillas que un aparato mandó con su OTRO id pasan al suyo.
+
+        Hasta la 2.11.0 la app tenía dos: el de siempre (el del sync, el de la
+        cuenta) y uno solo para `/community/beat-grid`. Ese no está en ninguna
+        cuenta, así que el PC y el Mac de un DJ valían por dos de los tres que
+        hacen falta, y «Borrar mis datos de la nube» no llegaba a sus filas.
+        Si con el de hoy ya hay una para ese tema, es la más nueva y se queda.
+        Repetirlo no hace nada. Quien llama comprueba que [de_antes] no es un
+        aparato registrado."""
+        if not device_id or de_antes == device_id or \
+                not ES_UN_ID_DE_ANTES(de_antes or ''):
+            return 0
+        n = 0
+        conn = self._open_conn()
+        try:
+            for tabla in ('beat_grid_corrections', 'community_vote_sources'):
+                movidas = conn.execute(
+                    f'UPDATE OR IGNORE {tabla} SET device_id = ? '
+                    'WHERE device_id = ?', (device_id, de_antes)).rowcount
+                conn.execute(f'DELETE FROM {tabla} WHERE device_id = ?',
+                             (de_antes,))
+                if tabla == 'beat_grid_corrections':
+                    n = movidas
+            conn.commit()
+        finally:
+            conn.close()
+        return n
 
     def get_community_beat_grid(self, fingerprint: str) -> Dict:
         """La corrección de rejilla de la comunidad, SOLO si la comparten
@@ -5062,7 +4894,7 @@ class AnalysisDB:
 
         Ahora: un voto por CUENTA (el más reciente de sus aparatos), se busca
         el grupo más grande de correcciones que COINCIDEN (mismo BPM final a
-        ±0,02 y misma fase a ±5 ms) y solo si ese grupo llega a tres se
+        ±0,02 y el beat en el mismo sitio a ±5 ms, `_coinciden_rejillas`) y solo si ese grupo llega a tres se
         devuelve su media. Si no llega, el ajuste va a CERO: los clientes ya
         publicados aplican cualquier ajuste distinto de cero que les llegue,
         así que callarlo aquí es lo único que los frena.
@@ -5072,7 +4904,7 @@ class AnalysisDB:
         try:
             c = conn.cursor()
             c.execute(
-                'SELECT device_id, bpm_adjust, beat_offset, original_bpm, '
+                'SELECT device_id, bpm_adjust, beat_offset, original_bpm, first_beat, '
                 "COALESCE(updated_at, created_at, '') AS cuando "
                 'FROM beat_grid_corrections WHERE fingerprint = ?',
                 (fingerprint,),
@@ -5082,23 +4914,19 @@ class AnalysisDB:
             conn.close()
 
         cuentas = self.cuentas_de_votantes(r['device_id'] for r in filas)
-        correcciones = list(_un_voto_por_cuenta(
+        # Dejarla a cero es retirar la corrección, no votar por la rejilla de
+        # su análisis (que en lo de antes empieza en el segundo 0). Se mira
+        # después de quedarse con lo último de cada cuenta.
+        correcciones = [c for c in _un_voto_por_cuenta(
             ((r['device_id'], r['cuando'],
               (r['bpm_adjust'] or 0.0, r['beat_offset'] or 0.0,
-               r['original_bpm'] or 0.0))
+               r['original_bpm'] or 0.0, r['first_beat']))
              for r in filas),
             cuentas,
-        ).values())
+        ).values() if c[0] or c[1]]
         grupo = _grupo_que_coincide(correcciones)
         if len(grupo) >= MIN_CUENTAS_CAMBIO_MANUAL:
-            n = len(grupo)
-            return {
-                'bpm_adjust': round(sum(g[0] for g in grupo) / n, 4),
-                'beat_offset': round(sum(g[1] for g in grupo) / n, 6),
-                'contributors': n,
-                'validated': True,
-                'original_bpm': round(sum(g[2] for g in grupo) / n, 2),
-            }
+            return _la_rejilla_de(grupo)
         return {
             'bpm_adjust': 0.0,
             'beat_offset': 0.0,
@@ -5417,10 +5245,6 @@ class AnalysisDB:
     # Mantenidos como wrappers de los genéricos arriba. Asi el codigo legacy
     # de main.py + clientes Flutter pre-Fase 4 siguen funcionando sin cambios.
 
-    def submit_track_type_override(self, fingerprint: str, device_id: str, track_type: str) -> None:
-        """Wrapper legacy: delega a submit_community_override(field='track_type')."""
-        self.submit_community_override(fingerprint, device_id, 'track_type', track_type)
-
     def get_track_type_consensus(self, fingerprint: str) -> Optional[Dict]:
         """Wrapper legacy: delega a get_community_consensus(field='track_type').
 
@@ -5436,10 +5260,6 @@ class AnalysisDB:
             'total': consensus['total'],
             'distribution': consensus['distribution'],
         }
-
-    def get_track_type_votes(self, fingerprint: str) -> Dict:
-        """Wrapper legacy: delega a get_community_votes(field='track_type')."""
-        return self.get_community_votes(fingerprint, 'track_type')
 
     # ==================== AUDD AUTO-TRIGGER LOG ====================
 
@@ -6187,37 +6007,6 @@ class AnalysisDB:
         finally:
             conn.close()
 
-    def get_funnel_counts(self, *, days: int = 30) -> dict:
-        """Devuelve, para los ultimos `days` dias, cuantos DISPOSITIVOS UNICOS
-        dispararon cada evento del embudo. Distinct por device_id → mide
-        personas, no repeticiones. La UI calcula el drop-off entre pasos.
-
-        Los eventos ANONIMOS (los de la web, que se mandan sin device_id a
-        proposito) cuentan uno por fila: `COUNT(DISTINCT device_id)` ignora los
-        NULL en SQL, asi que sin el COALESCE salian 0 por muchos que hubiera.
-        Para un evento sin identidad "dispositivos unicos" no esta definido."""
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            c.execute(
-                "SELECT event_name, "
-                "       COUNT(DISTINCT COALESCE(device_id, 'anon:' || id)) AS devices, "
-                "       COUNT(*) AS total "
-                "FROM events "
-                "WHERE timestamp >= datetime('now', ?) "
-                "GROUP BY event_name",
-                (f'-{int(days)} days',),
-            )
-            rows = c.fetchall()
-            return {
-                r['event_name']: {'devices': r['devices'], 'total': r['total']}
-                for r in rows
-            }
-        except sqlite3.OperationalError:
-            return {}
-        finally:
-            conn.close()
-
     def purge_old_events(self, *, keep_days: int = 90) -> int:
         """Borra eventos mas viejos de `keep_days`. Llamar al arranque para
         que la tabla no crezca sin limite. Devuelve filas borradas."""
@@ -6582,6 +6371,28 @@ class AnalysisDB:
             c.execute(f'DELETE FROM analysis_errors WHERE {clause}', params)
             conn.commit()
             return c.rowcount
+        except sqlite3.OperationalError:
+            return 0
+        finally:
+            conn.close()
+
+    def quitar_rutas_de_los_errores(self) -> int:
+        """Quita la ruta del fichero del DJ de los errores que mandó una app
+        de antes del 2026-12-27 (`validation.sin_rutas`). Devuelve cuántos."""
+        from validation import sin_rutas
+        conn = self._open_conn()
+        try:
+            c = conn.cursor()
+            filas = c.execute(
+                "SELECT id, error_msg FROM analysis_errors "
+                "WHERE endpoint LIKE 'client:%' AND error_msg IS NOT NULL"
+            ).fetchall()
+            cambios = [(limpio, i) for i, msg in filas
+                       if (limpio := sin_rutas(msg)) != msg]
+            c.executemany(
+                'UPDATE analysis_errors SET error_msg = ? WHERE id = ?', cambios)
+            conn.commit()
+            return len(cambios)
         except sqlite3.OperationalError:
             return 0
         finally:
@@ -7381,107 +7192,6 @@ class AnalysisDB:
             }
         except sqlite3.OperationalError:
             return {'error': 'tabla tracks no disponible'}
-        finally:
-            conn.close()
-
-    def get_fingerprint_stats(self) -> Dict[str, int]:
-        """Stats agregadas para el panel admin: cuantos tracks tienen
-        fingerprint, cuantos no, y cuantas colisiones hay (mismo fp,
-        distinto id). Las colisiones son la senal mas clara de que el
-        dedup actual exact-match esta dejando pasar duplicados — si la
-        cifra crece con el tiempo, justifica invertir en Hamming distance
-        (item 9 del backlog).
-        """
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            stats = {
-                'total_tracks': 0,
-                'with_fingerprint': 0,
-                'without_fingerprint': 0,
-                'unique_fingerprints': 0,
-                'collision_groups': 0,
-                'collision_extra_rows': 0,
-            }
-            r = c.execute('SELECT COUNT(*) AS n FROM tracks').fetchone()
-            stats['total_tracks'] = int(r['n']) if r else 0
-
-            r = c.execute(
-                'SELECT COUNT(*) AS n FROM tracks '
-                "WHERE fingerprint IS NOT NULL AND fingerprint != ''"
-            ).fetchone()
-            stats['with_fingerprint'] = int(r['n']) if r else 0
-            stats['without_fingerprint'] = stats['total_tracks'] - stats['with_fingerprint']
-
-            r = c.execute(
-                'SELECT COUNT(DISTINCT fingerprint) AS n FROM tracks '
-                "WHERE fingerprint IS NOT NULL AND fingerprint != ''"
-            ).fetchone()
-            stats['unique_fingerprints'] = int(r['n']) if r else 0
-
-            # Colisiones: grupos con >=2 tracks distintos compartiendo fp.
-            # "collision_extra_rows" = filas que sobran (cada grupo de N
-            # aporta N-1). Si suma 0, el dedup actual cubre todo.
-            r = c.execute(
-                'SELECT COUNT(*) AS groups, COALESCE(SUM(n - 1), 0) AS extras '
-                'FROM (SELECT fingerprint, COUNT(*) AS n FROM tracks '
-                "      WHERE fingerprint IS NOT NULL AND fingerprint != '' "
-                '      GROUP BY fingerprint HAVING n > 1)'
-            ).fetchone()
-            if r:
-                stats['collision_groups'] = int(r['groups'])
-                stats['collision_extra_rows'] = int(r['extras'])
-            return stats
-        except sqlite3.OperationalError:
-            return {
-                'total_tracks': 0,
-                'with_fingerprint': 0,
-                'without_fingerprint': 0,
-                'unique_fingerprints': 0,
-                'collision_groups': 0,
-                'collision_extra_rows': 0,
-            }
-        finally:
-            conn.close()
-
-    def count_analysis_sources(self) -> Dict[str, Dict[str, int]]:
-        """Breakdown agregado de `*_source` (bpm, key, genre, track_type)
-        a partir de los analisis guardados en `tracks.analysis_json`.
-
-        Las columnas fisicas no existen — los sources viven dentro del
-        JSON. Usamos `json_extract` (SQLite json1, presente en builds
-        modernas). Si el motor no tiene json1, devuelve dict vacio.
-
-        Returns:
-            {
-              'bpm': {'rekordbox': 12, 'local_engine': 80, ...},
-              'key': {...},
-              'genre': {...},
-              'track_type': {...},
-            }
-        """
-        fields = ('bpm_source', 'key_source', 'genre_source', 'track_type_source')
-        out: Dict[str, Dict[str, int]] = {f.replace('_source', ''): {} for f in fields}
-        conn = self._open_conn()
-        try:
-            c = conn.cursor()
-            for field in fields:
-                short = field.replace('_source', '')
-                try:
-                    rows = c.execute(
-                        f"SELECT COALESCE(json_extract(analysis_json, '$.{field}'), 'unknown') AS src, "
-                        '       COUNT(*) AS n '
-                        '  FROM tracks '
-                        ' WHERE analysis_json IS NOT NULL '
-                        ' GROUP BY src'
-                    ).fetchall()
-                    for r in rows:
-                        src = r['src'] or 'unknown'
-                        out[short][str(src)] = int(r['n'])
-                except sqlite3.OperationalError:
-                    # json1 no disponible en este SQLite — saltar el campo.
-                    continue
-            return out
         finally:
             conn.close()
 

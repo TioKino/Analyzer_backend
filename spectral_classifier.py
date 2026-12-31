@@ -26,7 +26,7 @@ El caller (main.py) hace ensemble con classify_track_type heuristic de Fase 1.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 import numpy as np
 import librosa

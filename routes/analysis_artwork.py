@@ -30,16 +30,19 @@ Como pasos 2-4: el router SI se monta (init + include_router) y los endpoints
 inline se BORRAN -> sin duplicacion stale.
 """
 
-import portadas
+import asyncio
 import json
 import logging
 import os
 import re
+import time
+import weakref
 from typing import List, Optional
+
+import portadas
 
 from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
-from fastapi.responses import FileResponse, Response
 
 from validation import artwork_online_allowed, get_client_ip, hay_sitio_en_disco
 from pydantic import BaseModel
@@ -180,7 +183,7 @@ class AcousticClustersRequest(BaseModel):
 
 
 @router.post("/acoustic-clusters")
-async def acoustic_clusters(request: AcousticClustersRequest):
+def acoustic_clusters(request: AcousticClustersRequest):
     """Cluster acustico de un lote de huellas — para detectar DUPLICADOS.
 
     El caso que resuelve: el mismo tema en dos ficheros distintos (otro codec,
@@ -221,7 +224,7 @@ class AcousticPendingRequest(BaseModel):
 
 
 @router.post("/acoustic/pending")
-async def acoustic_pending(request: AcousticPendingRequest):
+def acoustic_pending(request: AcousticPendingRequest):
     """De este lote de huellas, cuales se pueden CURAR subiendo el audio.
 
     Es el paso previo del backfill que si funciona en el Mac App Store y en
@@ -397,7 +400,6 @@ def _ficha_desde_fila(safe_fp, existing):
         # "mejor gana" en sync comunitario, item 8).
         result = {
             "id": existing.get('id'),
-            "filename": existing.get('filename'),
             "artist": existing.get('artist'),
             "title": existing.get('title'),
             "duration": existing.get('duration') or 0,
@@ -418,6 +420,9 @@ def _ficha_desde_fila(safe_fp, existing):
     # version del mismo audio (otro usuario) aporto una fuente superior despues
     # de que este track se analizara, el cliente la recibe al re-consultar.
     _merge_cluster_best_into(result, safe_fp, existing)
+    # El nombre del fichero es el del último DJ que lo analizó, y esto se lo
+    # damos a cualquiera que pregunte por la huella. La app no lo lee.
+    result.pop('filename', None)
     return result
 
 
@@ -443,8 +448,8 @@ async def get_analysis_by_fingerprint(fingerprint: str, request: Request = None)
     safe_fp = re.sub(r'[^a-fA-F0-9]', '', fingerprint or '')
     if not safe_fp:
         raise HTTPException(400, "fingerprint inválido")
-    existing = db.get_track_by_fingerprint(safe_fp)
-    if not existing:
+    ficha = await run_in_threadpool(_ficha_por_huella, safe_fp)
+    if not ficha:
         # Motor local sin el track en su BD: si Render lo tiene, se lo damos al
         # cliente tal cual. Sin esto el pre-check de dedup decia "ya analizado"
         # (gracias al mismo fallback en /check-analyzed-by-fingerprint) y aqui
@@ -457,9 +462,13 @@ async def get_analysis_by_fingerprint(fingerprint: str, request: Request = None)
             if remote:
                 return remote
         raise HTTPException(404, "fingerprint no encontrado")
-    ficha = _ficha_desde_fila(safe_fp, existing)
     await _apuntar_entregas(request, {safe_fp: ficha})
     return ficha
+
+
+def _ficha_por_huella(safe_fp: str) -> Optional[dict]:
+    fila = db.get_track_by_fingerprint(safe_fp)
+    return _ficha_desde_fila(safe_fp, fila) if fila else None
 
 
 class FichasPorHuellaRequest(BaseModel):
@@ -555,7 +564,7 @@ def _cacheada(clave: str):
 
 
 @router.head("/artwork/{track_id}")
-async def head_artwork(track_id: str):
+def head_artwork(track_id: str):
     """HEAD para /artwork/{track_id} - el cliente desktop pre-comprueba
     existencia antes de subir su propio artwork (evita re-upload). Solo
     mira el cache local del disco; NO dispara el fallback online del GET
@@ -588,6 +597,63 @@ def _artwork_media_type(ext: str) -> str:
     }.get(ext, 'image/jpeg')
 
 
+# Buscar una portada en internet son hasta 8 peticiones seguidas a iTunes,
+# Deezer y Last.fm (con ellos lentos, ~45 s), y una vista de la biblioteca pide
+# cientos de portadas. Como mucho estas a la vez, y las que esperan no ocupan
+# uno de los hilos que comparten todas las rutas (son 40: sin esto, una
+# biblioteca sin portadas dejaba al resto sin sitio).
+BUSQUEDAS_A_LA_VEZ = 6
+# Pasado esto sin turno, 404: es lo que la app pinta como «sin portada», y la
+# vuelve a pedir la próxima vez.
+ESPERA_DEL_TURNO_S = 20.0
+_turnos: 'weakref.WeakKeyDictionary' = weakref.WeakKeyDictionary()
+
+
+def _turno_de_busqueda() -> asyncio.Semaphore:
+    """El semáforo de las búsquedas, uno por event loop (en Render, uno)."""
+    loop = asyncio.get_running_loop()
+    if loop not in _turnos:
+        _turnos[loop] = asyncio.Semaphore(BUSQUEDAS_A_LA_VEZ)
+    return _turnos[loop]
+
+
+def _portada_guardada(track_id: str):
+    """(bytes, tipo) de la portada que hay en el disco, o None. Se lee entera
+    aquí y no con `FileResponse`, que abre el fichero al enviarlo: si se borra
+    entre medias es un 500 en vez de «no está»."""
+    for ext in ('jpg', 'png', 'jpeg', 'webp', 'gif'):
+        try:
+            with open(os.path.join(ARTWORK_CACHE_DIR, f"{track_id}.{ext}"),
+                      'rb') as f:
+                return f.read(), _artwork_media_type(ext)
+        except OSError:
+            continue
+    return None
+
+
+def _de_quien_es(track_id: str):
+    """(artista, título) del tema de esa portada, si se saben los dos."""
+    tema = db.get_track_by_fingerprint(track_id) or db.get_track_by_id(track_id)
+    if tema and tema.get('artist') and tema.get('title'):
+        return tema['artist'], tema['title']
+    return None
+
+
+def _buscar_y_guardar_portada(track_id: str, artist: str, title: str):
+    """(bytes, tipo) de la que hay en internet, ya guardada, o None."""
+    if buscar_portada is not None:
+        encontrada, definitivo = buscar_portada(artist, title)
+    else:
+        encontrada, definitivo = search_artwork_online(artist, title), False
+    if encontrada and encontrada.get('data'):
+        save_artwork_to_cache(
+            track_id, encontrada['data'], encontrada['mime_type'])
+        return encontrada['data'], encontrada['mime_type']
+    if definitivo:
+        _SIN_PORTADA[track_id] = time.time()
+    return None
+
+
 @router.get("/artwork/{track_id}")
 async def get_artwork(track_id: str, request: Request = None, online: int = 1):
     """Devuelve el artwork de un track como imagen.
@@ -605,87 +671,48 @@ async def get_artwork(track_id: str, request: Request = None, online: int = 1):
     """
     if not _ID_VALIDO.match(track_id or ''):
         raise HTTPException(404, "Artwork no encontrado")
-    for ext in ['jpg', 'png', 'jpeg', 'webp', 'gif']:
-        cache_path = os.path.join(ARTWORK_CACHE_DIR, f"{track_id}.{ext}")
-        if os.path.exists(cache_path):
-            # Leer los bytes AQUÍ (no FileResponse): FileResponse abre el
-            # fichero en la fase de envío ASGI, así que si el .jpg desaparece
-            # entre el os.path.exists y el envío (race con un wipe / borrado
-            # concurrente) lanza FileNotFoundError SIN capturar → 500 feo. Con
-            # la lectura en el handler, un fichero que se esfumó cae a la
-            # cascada (online / 404) en vez de reventar.
-            try:
-                with open(cache_path, 'rb') as f:
-                    data = f.read()
-                return Response(content=data, media_type=_artwork_media_type(ext))
-            except OSError:
-                continue
-
-    # Fallback: buscar online por artist+title si tenemos el track en BD.
-    if not online or _sin_portada_reciente(track_id):
+    imagen = await run_in_threadpool(_portada_guardada, track_id)
+    if not imagen and online and search_artwork_online \
+            and not _sin_portada_reciente(track_id):
+        try:
+            tema = await run_in_threadpool(_de_quien_es, track_id)
+            # El camino caro lleva cupo APARTE por IP (SEC-13). Servir una
+            # portada guardada no se capa (la app pide cientos al pintar la
+            # biblioteca), pero salir a internet sí: un bucle sobre huellas sin
+            # portada haría que iTunes o Deezer limitaran a Render, y con él a
+            # todos. Con el cupo agotado es un 404 y no un 429: la app ya lo
+            # pinta como «sin portada».
+            if tema and request is not None and not artwork_online_allowed(
+                    get_client_ip(request)):
+                logger.warning(
+                    f"[Artwork] Cupo de busqueda online agotado para esta IP; "
+                    f"no se sale a internet ({track_id[:8]})")
+            elif tema:
+                turno = _turno_de_busqueda()
+                await asyncio.wait_for(turno.acquire(), ESPERA_DEL_TURNO_S)
+                try:
+                    logger.info(f"[Artwork] Cache MISS para {track_id[:8]}, "
+                                "buscando online...")
+                    imagen = await run_in_threadpool(
+                        _buscar_y_guardar_portada, track_id, *tema)
+                finally:
+                    turno.release()
+        except asyncio.TimeoutError:
+            logger.info(f"[Artwork] {track_id[:8]} sin turno para buscar")
+        except Exception as e:
+            logger.warning(f"[Artwork] Fallback online error: {e}")
+    if not imagen:
         raise HTTPException(404, "Artwork no encontrado")
-    try:
-        existing = db.get_track_by_fingerprint(track_id) or db.get_track_by_id(track_id)
-        if existing:
-            artist = existing.get('artist')
-            title = existing.get('title')
-            if artist and title and search_artwork_online:
-                # SEC-13: el camino caro lleva cupo APARTE por IP. Servir una
-                # caratula cacheada (bloque de arriba) NO se capa —la app pide
-                # cientos al pintar la biblioteca y capar eso romperia el uso
-                # normal— pero salir a internet si: son hasta 8 peticiones a
-                # iTunes/Deezer/Last.fm desde la IP de Render, y un bucle sobre
-                # fingerprints sin caratula puede hacer que esas APIs nos
-                # limiten o baneen, lo que degradaria el servicio para TODOS.
-                #
-                # Al agotarse el cupo NO se lanza 429: se salta la busqueda y se
-                # cae al 404 del final, que es la respuesta normal de "no hay
-                # caratula" y que el cliente ya pinta como placeholder. Meter un
-                # estado de error nuevo romperia UI que hoy funciona.
-                #
-                # OJO: aqui NO se puede `raise` — este bloque vive dentro de un
-                # `try/except Exception` que se lo tragaria y loguearia
-                # "Fallback online error", que es un mensaje falso.
-                if request is not None and not artwork_online_allowed(
-                        get_client_ip(request)):
-                    logger.warning(
-                        f"[Artwork] Cupo de busqueda online agotado para esta IP; "
-                        f"no se sale a internet ({track_id[:8]})"
-                    )
-                else:
-                    logger.info(f"[Artwork] Cache MISS para {track_id[:8]}, buscando online...")
-                    # search_artwork_online encadena hasta 8 peticiones HTTP
-                    # SINCRONAS (iTunes busqueda + descarga, Deezer x2, Last.fm x2)
-                    # con timeouts de 5-8 s. Llamarla directa desde este handler
-                    # async congelaba el event loop del unico worker hasta ~45 s.
-                    if buscar_portada is not None:
-                        encontrada, definitivo = await run_in_threadpool(
-                            buscar_portada, artist, title)
-                    else:
-                        encontrada = await run_in_threadpool(
-                            search_artwork_online, artist, title)
-                        definitivo = False
-                    if encontrada and encontrada.get('data'):
-                        save_artwork_to_cache(
-                            track_id, encontrada['data'], encontrada['mime_type'])
-                        # Devolver los bytes que ya tenemos en memoria (no re-leer
-                        # el fichero recién guardado → no puede fallar por race).
-                        return Response(
-                            content=encontrada['data'],
-                            media_type=encontrada['mime_type'])
-                    if definitivo:
-                        import time
-                        _SIN_PORTADA[track_id] = time.time()
-    except Exception as e:
-        logger.warning(f"[Artwork] Fallback online error: {e}")
+    return Response(content=imagen[0], media_type=imagen[1])
 
-    raise HTTPException(404, "Artwork no encontrado")
+
+_MAX_PORTADA_BYTES = 5 * 1024 * 1024
 
 
 @router.post("/artwork/upload/{fingerprint}")
-async def upload_artwork(fingerprint: str, request: Request,
-                         file: UploadFile = File(...),
-                         solo_si_falta: int = 0):
+def upload_artwork(fingerprint: str, request: Request,
+                   file: UploadFile = File(...),
+                   solo_si_falta: int = 0):
     """Recibe artwork desde el local engine para que Render lo sirva
     también a otros devices vía `/artwork/{fingerprint}`. Sin esto,
     cuando el local engine analiza un track el artwork se queda en
@@ -712,18 +739,17 @@ async def upload_artwork(fingerprint: str, request: Request,
         raise HTTPException(400, "fingerprint inválido")
     quien = None
     if not solo_si_falta:
-        quien = await run_in_threadpool(
-            dispositivo_del_token, request.headers.get("X-Device-Token", ""))
+        quien = dispositivo_del_token(request.headers.get("X-Device-Token", ""))
         if not quien:
             solo_si_falta = 1
     habia = _cacheada(safe_fp)[0]
     if solo_si_falta and habia:
         return {"status": "exists", "fingerprint": safe_fp}
 
-    content = await file.read()
-    if not content or len(content) < 100:
+    content = file.file.read(_MAX_PORTADA_BYTES + 1)
+    if len(content) < 100:
         raise HTTPException(400, "archivo vacío o demasiado pequeño")
-    if len(content) > 5 * 1024 * 1024:
+    if len(content) > _MAX_PORTADA_BYTES:
         raise HTTPException(400, "artwork demasiado grande (max 5MB)")
 
     # Detectar tipo por bytes mágicos. Defaults a jpg si no clarifica.
@@ -752,8 +778,7 @@ async def upload_artwork(fingerprint: str, request: Request,
 
     # Reducida a un tamaño razonable si es grande, y sin dejar otra
     # extensión de la misma huella (`portadas.guardar`, desde el 2026-11-19).
-    _, tam = await run_in_threadpool(
-        portadas.guardar, ARTWORK_CACHE_DIR, safe_fp, content, ext)
+    _, tam = portadas.guardar(ARTWORK_CACHE_DIR, safe_fp, content, ext)
     _SIN_PORTADA.pop(safe_fp, None)
     if habia:
         logger.info(f"[Artwork] {safe_fp} pisada por {quien}")

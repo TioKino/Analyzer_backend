@@ -9,11 +9,9 @@ cuenta entera (6,9 s medidos), con el único proceso de Render parado mientras.
 
     pytest test_el_pull_pagina_en_sql.py -v
 """
-import ast
 import inspect
 import os
 import tempfile
-import textwrap
 import uuid
 
 import pytest
@@ -72,7 +70,9 @@ class TestSoloSeDecodificaLaPagina:
         body = client.get(f"/sync/pull/{movil}?full=true&limit=200&offset=600").json()
 
         assert len(body["changes"]) == 200 and body["has_more"] is True
-        assert len(leidos) <= 210, f"decodificó {len(leidos)} payloads para 200"
+        # Ni los de la página: el payload sale tal como está guardado (desde
+        # el 2026-12-25). Lo que quede es el `.json()` del propio test.
+        assert len(leidos) <= 5, f"decodificó {len(leidos)} payloads para 200"
 
     def test_la_ultima_pagina_dice_que_no_quedan(self, client):
         pc, movil = _pareja(client)
@@ -88,21 +88,49 @@ class TestSoloSeDecodificaLaPagina:
         _subir(client, pc, 300)
 
         primero = client.get(f"/sync/pull/{movil}").json()
+        # La app sube lo suyo nada más aplicarse la descarga; sin eso, el
+        # servidor entiende que no le llegó (`_pide_otra_sin_haber_subido`).
+        _subir(client, movil, 1)
         segundo = client.get(f"/sync/pull/{movil}").json()
 
         assert primero["total"] >= 300
         assert segundo["total"] == 0
 
 
+class TestLoQueViaja:
+    def test_el_payload_llega_igual_que_se_subio(self, client):
+        pc, movil = _pareja(client)
+        raro = {"título": "Ñandú — «Órbita» 🎧", "n": [1, 2.5, None, True],
+                "dentro": {"comillas": '\\ " \n', "vacío": {}}}
+        client.post("/sync/push", json={
+            "device_id": pc, "device_type": "windows", "changes": [
+                {"data_type": "analysis", "item_key": "t'\"1", "payload": raro},
+                {"data_type": "session", "item_key": "all_sessions",
+                 "payload": {"sessions": []}, "deleted": True}]})
+        cambios = client.get(f"/sync/pull/{movil}").json()["changes"]
+        assert [(c["item_key"], c["payload"], c["deleted"]) for c in cambios] \
+            == [("t'\"1", raro, False), ("all_sessions", {"sessions": []}, True)]
+
+    def test_va_comprimido_si_el_cliente_lo_pide(self, client):
+        """17 MB por 5.000 temas, y la app espera 30 s: comprimidos son 2,5."""
+        pc, movil = _pareja(client)
+        _subir(client, pc, 300)
+        ruta = f"/sync/pull/{movil}?full=true"
+        con = client.get(ruta, headers={"Accept-Encoding": "gzip"})
+        sin = client.get(ruta, headers={"Accept-Encoding": "identity"})
+        assert con.headers["content-encoding"] == "gzip"
+        assert "content-encoding" not in sin.headers
+        a, b = con.json(), sin.json()
+        assert a["changes"] == b["changes"] and len(a["changes"]) == 300
+        assert int(con.headers["content-length"]) < len(sin.content) / 3
+
+
 class TestFueraDelEventLoop:
     def test_la_ruta_manda_el_trabajo_a_un_hilo(self):
+        """Una ruta `def` la corre FastAPI en el threadpool (las demás, en
+        `test_nada_para_el_event_loop.py`)."""
         import sync_endpoints
-        arbol = ast.parse(textwrap.dedent(inspect.getsource(sync_endpoints.sync_pull)))
-        llamadas = [n.func.id for n in ast.walk(arbol)
-                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
-        assert "run_in_threadpool" in llamadas
-        # Y nada de leer sync_items en el propio bucle.
-        assert "FROM sync_items" not in inspect.getsource(sync_endpoints.sync_pull)
+        assert not inspect.iscoroutinefunction(sync_endpoints.sync_pull)
 
     def test_el_hilo_usa_su_propia_conexion(self):
         import sync_endpoints

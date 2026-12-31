@@ -15,6 +15,7 @@ routes/search.py (paso 2): este router SI se monta y los endpoints inline
 se BORRAN -> sin duplicacion stale.
 """
 
+import math
 import re
 import logging
 import os
@@ -161,10 +162,25 @@ class BeatGridCorrectionRequest(BaseModel):
     bpm_adjust: float = 0.0
     beat_offset: float = 0.0
     original_bpm: float = 0.0
+    # El segundo del audio en el que cae un beat (desde el 2026-12-30): lo que
+    # se puede comparar entre DJs. `beat_offset` cuenta desde el análisis de
+    # cada uno.
+    first_beat: Optional[float] = None
 
 @community_router.post("/community/beat-grid")
-async def submit_beat_grid_correction(request: BeatGridCorrectionRequest, http: Request):
+def submit_beat_grid_correction(request: BeatGridCorrectionRequest, http: Request):
     """Recibe correccion de beat grid de un DJ"""
+    if not (math.isfinite(request.bpm_adjust) and abs(request.bpm_adjust) <= 500
+            and math.isfinite(request.beat_offset)
+            and abs(request.beat_offset) <= 600
+            and math.isfinite(request.original_bpm)
+            and 0 <= request.original_bpm <= 999
+            and (request.first_beat is None
+                 or (math.isfinite(request.first_beat)
+                     and abs(request.first_beat) <= 36000))
+            and (request.original_bpm == 0
+                 or request.original_bpm + request.bpm_adjust > 0)):
+        raise HTTPException(400, "Rejilla fuera de rango")
     _guard_vote_source(http, request.fingerprint, request.device_id)
     try:
         db.submit_beat_grid_correction(
@@ -173,9 +189,11 @@ async def submit_beat_grid_correction(request: BeatGridCorrectionRequest, http: 
             bpm_adjust=request.bpm_adjust,
             beat_offset=request.beat_offset,
             original_bpm=request.original_bpm,
+            first_beat=request.first_beat,
         )
-        print(f"[Community] Beat grid correction: fp={request.fingerprint[:8]}... "
-              f"BPM+{request.bpm_adjust:.2f} OFF+{request.beat_offset*1000:.1f}ms")
+        logger.info(
+            f"[Community] Beat grid correction: fp={request.fingerprint[:8]}... "
+            f"BPM+{request.bpm_adjust:.2f} OFF+{request.beat_offset*1000:.1f}ms")
         return {"status": "ok"}
     except Exception as e:
         logger.error(f"[Community] Error saving beat grid: {e}")
@@ -184,7 +202,7 @@ async def submit_beat_grid_correction(request: BeatGridCorrectionRequest, http: 
         raise HTTPException(500, "Error interno")
 
 @community_router.get("/community/beat-grid/{fingerprint}")
-async def get_community_beat_grid(fingerprint: str):
+def get_community_beat_grid(fingerprint: str):
     """Obtiene la correccion promedio de la comunidad"""
     try:
         result = db.get_community_beat_grid(fingerprint)
@@ -201,7 +219,8 @@ class BeatGridBatchRequest(BaseModel):
 async def get_community_beat_grids(req: BeatGridBatchRequest):
     """Las rejillas de la comunidad de varios temas en UNA llamada, solo las
     VALIDADAS (tres cuentas que coinciden): {huella: {bpm_adjust,
-    beat_offset, contributors, validated, original_bpm}}. Lo usa el import de
+    beat_offset, contributors, validated, original_bpm}} y, si los tres dijeron
+    en qué segundo cae el beat, `bpm` y `first_beat`. Lo usa el import de
     escritorio, que pedía una por tema nuevo. Máximo 500."""
     fps = req.fingerprints or []
     if len(fps) > 500:
@@ -276,7 +295,8 @@ def _validate_community_field(field: str, value: str):
             bpm_val = float(normalized)
         except (TypeError, ValueError):
             return None, "bpm debe ser numerico"
-        if bpm_val <= 0 or bpm_val > 999:
+        # `nan` pasa cualquier comparación: ni es <= 0 ni es > 999.
+        if not math.isfinite(bpm_val) or bpm_val <= 0 or bpm_val > 999:
             return None, "bpm fuera de rango (0.1-999)"
         from bpm_utils import normalize_bpm_to_canonical
         try:
@@ -287,7 +307,7 @@ def _validate_community_field(field: str, value: str):
     if field == 'energy':
         try:
             e_val = int(float(normalized))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):  # `inf` desborda
             return None, "energy debe ser entero"
         if e_val < 1 or e_val > 10:
             return None, "energy debe estar entre 1 y 10"
@@ -348,7 +368,7 @@ def _community_override_response(fingerprint: str, field: str) -> dict:
 
 
 @community_router.post("/community/override")
-async def submit_community_override(request: CommunityOverrideRequest, http: Request = None):
+def submit_community_override(request: CommunityOverrideRequest, http: Request = None):
     """Recibe un voto de un DJ sobre cualquier campo categorico de un track.
 
     Campos soportados: track_type, key, camelot, genre, subgenre.
@@ -385,7 +405,7 @@ async def submit_community_override(request: CommunityOverrideRequest, http: Req
 
 
 @community_router.get("/community/override/{field}/{fingerprint}")
-async def get_community_override(field: str, fingerprint: str):
+def get_community_override(field: str, fingerprint: str):
     """Devuelve consensus + distribucion de votos para (field, fingerprint)."""
     if field not in COMMUNITY_VALID_FIELDS:
         raise HTTPException(400, f"field no soportado: {field}")
@@ -403,7 +423,7 @@ async def get_community_override(field: str, fingerprint: str):
 
 
 @community_router.delete("/community/override/{field}/{fingerprint}")
-async def delete_community_override(field: str, fingerprint: str, device_id: str):
+def delete_community_override(field: str, fingerprint: str, device_id: str):
     """Retira el voto del device sobre (field, fingerprint). Fase 5.5.
 
     Idempotente: si el voto no existia, devuelve 200 con deleted=False. Asi
@@ -483,7 +503,7 @@ _TIPOS_DE_NOTA = {'general', 'technique', 'mixing', 'warning'}
 
 
 @community_router.post("/community/notes")
-async def post_community_note(req: CommunityNoteRequest, http: Request = None):
+def post_community_note(req: CommunityNoteRequest, http: Request = None):
     """Un DJ deja una nota publica en un track (visible para todos)."""
     if not req.note_text.strip():
         raise HTTPException(400, "note_text vacio")
@@ -525,7 +545,7 @@ async def post_community_note(req: CommunityNoteRequest, http: Request = None):
 
 
 @community_router.get("/community/notes/{fingerprint}")
-async def get_community_notes(fingerprint: str):
+def get_community_notes(fingerprint: str):
     """Devuelve todas las notas de la comunidad para un track."""
     try:
         notes = db.get_community_notes(fingerprint)
@@ -548,7 +568,7 @@ def lleva_un_enlace(texto) -> bool:
 
 
 @community_router.post("/community/notes/{note_id}/denunciar")
-async def denunciar_nota(note_id: int, device_id: str = "", http: Request = None):
+def denunciar_nota(note_id: int, device_id: str = "", http: Request = None):
     """Denuncia una nota pública (auditoría S2, 2026-11-13). Una por
     denunciante —el aparato si lo manda, el hash de la IP si no—, y con
     `NOTA_OCULTA_CON_DENUNCIAS` distintos la nota deja de servirse. Quien la
@@ -573,7 +593,7 @@ async def denunciar_nota(note_id: int, device_id: str = "", http: Request = None
 
 
 @community_router.post("/community/notes/{note_id}/upvote")
-async def upvote_note(note_id: int, device_id: str = "", http: Request = None):
+def upvote_note(note_id: int, device_id: str = "", http: Request = None):
     """Sube un voto a una nota comunitaria. Uno por votante.
 
     `device_id` es opcional para no romper al cliente actual, que llama sin
@@ -598,7 +618,7 @@ async def upvote_note(note_id: int, device_id: str = "", http: Request = None):
 
 
 @community_router.post("/community/rate")
-async def rate_track_endpoint(req: TrackRatingRequest, http: Request = None):
+def rate_track_endpoint(req: TrackRatingRequest, http: Request = None):
     """Un DJ puntua un track (1-5 estrellas). Una valoracion por DJ por track.
     rating=0 QUITA la valoracion del DJ (toggle off desde la UI).
 
@@ -616,11 +636,11 @@ async def rate_track_endpoint(req: TrackRatingRequest, http: Request = None):
         return {"status": "ok", **result}
     except Exception as e:
         logger.error(f"[Community] Error rating: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Error interno")
 
 
 @community_router.get("/community/popularity/{fingerprint}")
-async def get_popularity(fingerprint: str, device_id: str = ""):
+def get_popularity(fingerprint: str, device_id: str = ""):
     """Devuelve popularidad + rating medio + tu rating para un track."""
     try:
         pop = db.get_track_popularity(fingerprint)
@@ -635,31 +655,40 @@ async def get_popularity(fingerprint: str, device_id: str = ""):
 # el 2026-11-12 (auditoría, S6).
 
 
+# La app manda la biblioteca entera en `library-updates`; la mayor que hay son
+# unos 15.000 temas.
+MAX_HUELLAS_POR_PETICION = 60_000
+
+
 class MyRatingsBatchRequest(BaseModel):
     fingerprints: List[str]
     device_id: str
 
 
 @community_router.post("/community/my-ratings/batch")
-async def get_my_ratings_batch(req: MyRatingsBatchRequest):
+def get_my_ratings_batch(req: MyRatingsBatchRequest):
     """Rating PROPIO (de este device_id) de varios tracks en UNA llamada. Lo usa
     la columna de rating personal de la libreria desktop. Devuelve {fingerprint:
     rating}; los no valorados por este device no aparecen (cliente asume 0)."""
     try:
-        return db.get_my_ratings_batch(req.fingerprints, req.device_id)
+        return db.get_my_ratings_batch(
+            req.fingerprints[:MAX_HUELLAS_POR_PETICION], req.device_id)
     except Exception as e:
+        # Un `{}` diría que no has valorado ninguno, y la app lo da por bueno.
         logger.error(f"[Community] Error my-ratings batch: {e}")
-        return {}
+        raise HTTPException(503, "No se han podido leer tus estrellas")
 
 
 class LibraryUpdatesRequest(BaseModel):
     fingerprints: List[str]
     since: Optional[str] = None       # ISO-8601; None = sin filtro temporal
     device_id: Optional[str] = None   # el propio: se EXCLUYE del conteo
+    # El otro id que tuvo la app hasta la 2.11.0 (`mudar_el_id_de_antes`).
+    id_de_antes: Optional[str] = None
 
 
 @community_router.post("/community/library-updates")
-async def get_library_updates(req: LibraryUpdatesRequest):
+def get_library_updates(req: LibraryUpdatesRequest):
     """MEMORIA COLECTIVA — que gano MI biblioteca desde `since`.
 
     Gancho de retencion (FASE 4 del RETENTION_PLAN): el cliente manda los
@@ -668,16 +697,31 @@ async def get_library_updates(req: LibraryUpdatesRequest):
     desde la ultima vez. Es el motivo para volver a abrir la app y el
     diferenciador frente a Rekordbox.
 
-    El propio `device_id` se excluye: contar las aportaciones del usuario como
-    "mejoras de la comunidad" seria mentira y quemaria el mensaje.
+    La cuenta del propio `device_id` se excluye: contar las aportaciones del
+    usuario como "mejoras de la comunidad" seria mentira y quemaria el mensaje.
+
+    Con `id_de_antes` pasa antes sus rejillas al id de hoy y lo confirma
+    (`mudado`): la app deja de mandarlo.
 
     Devuelve {tracks_updated, by_type, examples}. Best-effort: {} si falla."""
+    mudado = False
     try:
-        return db.get_community_updates_for_library(
-            req.fingerprints,
+        if (req.id_de_antes and req.device_id
+                and _device_is_registered(req.id_de_antes) is False):
+            n = db.mudar_el_id_de_antes(req.id_de_antes, req.device_id)
+            mudado = True
+            if n:
+                logger.info(f"[Community] {n} rejillas del id de antes de "
+                            f"{req.device_id[:8]}… pasadas al suyo")
+    except Exception as e:
+        logger.error(f"[Community] Error mudando el id de antes: {e}")
+    try:
+        r = db.get_community_updates_for_library(
+            req.fingerprints[:MAX_HUELLAS_POR_PETICION],
             since=req.since,
             exclude_device_id=req.device_id,
         )
     except Exception as e:
         logger.error(f"[Community] Error library-updates: {e}")
-        return {}
+        r = {}
+    return {**r, "mudado": True} if mudado else r

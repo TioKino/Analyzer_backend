@@ -7,7 +7,8 @@ FAN-OUT inteligente de /recognize:
                                                       NO reintenta (seria en balde).
   - AudD no pudo fingerprintear   -> (None, False) -> audio malo; reintentar con
     (status != success)                              otro preprocesado SI vale.
-  - HTTP error                    -> (None, False) -> idem, reintentar.
+  - No contesta (HTTP, sin saldo) -> AuddNoContesta -> ni reintento ni «audio
+                                                      malo» (`test_audd_no_contesta`).
 
 Asi el caso comun del DJ (tema underground que AudD no conoce: huella OK, sin
 match) gasta 1 llamada en vez de 3.
@@ -16,6 +17,9 @@ match) gasta 1 llamada en vez de 3.
 import os
 import tempfile
 
+import pytest
+
+import audd_helper
 import main
 
 
@@ -70,7 +74,6 @@ def test_audd_error_is_not_processed(monkeypatch):
     assert ok is False  # -> el caller SI reintenta con otro preprocesado
 
 
-def test_http_error_is_not_processed(monkeypatch):
-    td, ok = _run(monkeypatch, {}, status_code=500)
-    assert td is None
-    assert ok is False
+def test_un_error_http_no_es_un_audio_malo(monkeypatch):
+    with pytest.raises(audd_helper.AuddNoContesta):
+        _run(monkeypatch, {}, status_code=500)

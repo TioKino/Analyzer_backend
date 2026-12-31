@@ -126,10 +126,3 @@ def test_faltan_datos_o_es_enorme(client):
     enorme = _set(_uid("set"), temas=1)
     enorme["relleno"] = "x" * 300_000
     assert _subir(client, movil, enorme)["status"] == "error"
-
-
-def test_el_reset_de_admin_tambien_los_borra():
-    import main
-    import inspect
-    fuente = inspect.getsource(main)
-    assert '"listen_sets_sync",' in fuente

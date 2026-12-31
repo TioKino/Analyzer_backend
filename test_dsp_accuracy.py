@@ -147,7 +147,7 @@ class TestTonalidad:
 
     def test_camelot_coherente_con_la_tabla(self, dsp):
         """El camelot no puede contradecir a la key: son el mismo dato."""
-        from models import KEY_TO_CAMELOT
+        from main import KEY_TO_CAMELOT
 
         r = _analyze(dsp, _chord([NOTE_HZ[n] for n in ('C', 'E', 'G')]))
         if r.key in KEY_TO_CAMELOT:

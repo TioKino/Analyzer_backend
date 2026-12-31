@@ -18,7 +18,8 @@ import tempfile
 
 import pytest
 
-from artwork_and_cuepoints import extract_artwork_from_file, extract_id3_metadata
+from artwork_and_cuepoints import extract_artwork_from_file
+from etiquetas import extract_id3_metadata
 
 
 def _write_tmp(suffix: str, data: bytes) -> str:
@@ -50,7 +51,9 @@ def test_extract_artwork_no_revienta_con_basura(suffix):
         os.remove(path)
 
 
-@pytest.mark.parametrize('suffix', ['.m4a', '.mp4', '.mp3', '.flac'])
+@pytest.mark.parametrize('suffix', [
+    '.m4a', '.mp4', '.mp3', '.flac', '.wav', '.aiff', '.ogg', '.opus', '.wma',
+    '.aac'])
 def test_extract_id3_no_revienta_con_basura(suffix):
     path = _write_tmp(suffix, GARBAGE)
     try:

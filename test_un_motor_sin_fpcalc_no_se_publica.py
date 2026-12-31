@@ -102,11 +102,12 @@ def test_el_abort_dice_QUE_se_rompe_y_DONDE_poner_el_binario():
 # ============================================================================
 
 def test_health_reporta_fpcalc():
-    src = _fuente('main.py')
-    i = src.find('async def health():')
-    assert i > 0, 'cambio la firma de /health'
-    cuerpo = src[i:i + 4000]
-    assert '"fpcalc"' in cuerpo, (
+    from fastapi.testclient import TestClient
+
+    import main
+
+    comprobado = TestClient(main.app).get('/health').json()['checks']
+    assert comprobado.get('fpcalc'), (
         '/health no dice el estado de fpcalc. Es el unico binario cuyo fallo es '
         'silencioso y era el unico que faltaba en los checks'
     )
@@ -182,3 +183,28 @@ def test_las_rutas_del_spec_son_relativas_AL_SPEC_no_al_cwd():
     assert 'SPEC' in src[i:i + 200], (
         '_AQUI deberia salir de la ruta del propio .spec'
     )
+
+
+# ============================================================================
+# 3. LLEVA TODOS LOS MÓDULOS DEL SERVIDOR
+# ============================================================================
+
+def test_los_specs_llevan_los_modulos_que_hay():
+    """Las listas salen de la carpeta. A mano se quedaban con los borrados y sin
+    los nuevos (`fusion`, `portadas`, `pro`…)."""
+    for spec in _SPECS:
+        src = _fuente(spec)
+        i = src.index('local_modules = sorted(')
+        trozo = src[i:src.index('datas = []', i)]
+        antes = os.getcwd()
+        os.chdir(_AQUI)
+        try:
+            d = {'os': os}
+            exec(trozo, d)  # noqa: S102 - es nuestro propio spec
+        finally:
+            os.chdir(antes)
+        assert {'main', 'fusion', 'motor_local_cerrado', 'routes',
+                'routes.community'} <= set(d['nuestros']), spec
+        assert not [m for m in d['nuestros'] if m.startswith('test_')
+                    or m in ('conftest', 'routes.__init__')], spec
+        assert '+ nuestros +' in src, f'{spec}: no van en hiddenimports'

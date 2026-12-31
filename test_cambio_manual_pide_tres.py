@@ -18,7 +18,6 @@ Hasta ese día había dos puertas por debajo de tres:
 """
 
 import os
-import re
 import sys
 
 import pytest
@@ -107,19 +106,32 @@ def test_se_compara_el_bpm_final_no_el_ajuste(db):
     assert db.get_community_beat_grid(FP)['validated'] is True
 
 
-def test_el_genero_no_se_aplica_con_dos_votos():
-    # El bloque de consenso vive dentro de `analyze_audio` y no se puede
-    # llamar sin librosa; se mira el fuente. Lo que se busca es que no quede
-    # ninguna rama que aplique un voto de menos de tres.
+@pytest.mark.parametrize('votos,sale', [
+    (2, ('Techno', 'spectral_analysis')), (3, ('Trance', 'consensus_3'))])
+def test_el_genero_votado_se_aplica_con_tres(monkeypatch, votos, sale):
+    import main
+
+    monkeypatch.setattr(main.db, 'get_all_consensus',
+                        lambda fp: {'genre': ('Trance', votos)})
+    for nombre in ('_attach_acoustic', '_preview_si_falta'):
+        monkeypatch.setattr(main, nombre, lambda *a, **k: None)
+    r = main.AnalysisResult(
+        title='Tema', artist='Alguien', duration=240, bpm=128,
+        bpm_confidence=0.9, bpm_source='analysis', key='Am', camelot='8A',
+        key_confidence=0.9, key_source='analysis', energy_raw=0.2,
+        energy_normalized=0.5, energy_dj=5, groove_score=0.5, swing_factor=0.1,
+        has_intro=False, has_buildup=False, has_drop=False,
+        has_breakdown=False, has_outro=False, structure_sections=[],
+        track_type='peak_time', genre='Techno', has_vocals=False,
+        has_heavy_bass=False, has_pads=False, percussion_density=0.5,
+        mix_energy_start=0.5, mix_energy_end=0.5, drop_timestamp=0.0)
+    huella = f'votos-{votos}-' + 'c' * 20
+    sale_de = main._guardar_el_analisis(
+        main._Subida(nombre='tema.mp3', aparato=None, plataforma=None,
+                     force_audd=False), huella, '/tmp/no-existe.mp3', r)
+    assert (sale_de.genre, sale_de.genre_source) == sale
+
+
+def test_ningun_genero_con_dos_votos():
     with open(os.path.join(AQUI, 'main.py'), encoding='utf-8') as fh:
-        fuente = fh.read()
-    assert 'suggestion_{' not in fuente, 'volvió el género con dos votos'
-    # Solo el bloque que APLICA el consenso al análisis. `/correction` sigue
-    # contestando «suggestion» con dos votos, pero eso es una etiqueta de la
-    # respuesta: no cambia el tema de nadie.
-    bloque = fuente[fuente.index('PRIORIDAD DE GENERO'):
-                    fuente.index('Guardar en BD. engine_source')]
-    assert 'MIN_CUENTAS_CAMBIO_MANUAL' in bloque
-    for umbral in re.findall(r'\[1\] >= (\d+)|votes >= (\d+)', bloque):
-        n = int(next(u for u in umbral if u))
-        assert n >= 3, f'un cambio manual se aplica con {n} votos'
+        assert 'suggestion_{' not in fh.read(), 'volvió el género con dos votos'

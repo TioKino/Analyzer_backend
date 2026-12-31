@@ -22,10 +22,10 @@ inline se BORRAN -> sin duplicacion stale.
 import logging
 import os
 import re
+import uuid
 from typing import List
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -52,7 +52,7 @@ preview_router = APIRouter(tags=["preview"])
 
 
 @preview_router.get("/preview/{track_id}")
-async def get_preview(track_id: str):
+def get_preview(track_id: str):
     """
     Sirve el snippet de preview de un track (MP3 6s mono 64kbps).
     
@@ -87,7 +87,7 @@ class PreviewCheckRequest(BaseModel):
     track_ids: List[str]
 
 @preview_router.post("/previews/check")
-async def check_previews(request: PreviewCheckRequest):
+def check_previews(request: PreviewCheckRequest):
     """
     Devuelve qué track_ids tienen preview snippet disponible.
     
@@ -115,7 +115,7 @@ async def check_previews(request: PreviewCheckRequest):
 
 
 @preview_router.post("/artworks/check")
-async def check_artworks(request: PreviewCheckRequest):
+def check_artworks(request: PreviewCheckRequest):
     """
     Devuelve qué track_ids ya tienen artwork cacheado en Render.
 
@@ -160,29 +160,10 @@ def parece_mp3(contenido: bytes) -> bool:
             and (contenido[1] & 0xE0) == 0xE0)
 
 
-async def _leer_con_tope(file: UploadFile, tope: int) -> bytes:
-    """El cuerpo de la subida, por bloques, cortando en cuanto pasa de [tope].
-
-    `await file.read()` a secas trae el fichero ENTERO a memoria antes de
-    poder mirar cuánto pesa: con una subida anónima eso es un OOM a la carta.
-    """
-    trozos = []
-    total = 0
-    while True:
-        trozo = await file.read(64 * 1024)
-        if not trozo:
-            break
-        total += len(trozo)
-        if total > tope:
-            raise HTTPException(400, "Archivo demasiado grande")
-        trozos.append(trozo)
-    return b''.join(trozos)
-
-
 @preview_router.post("/preview/upload/{track_id}")
-async def upload_preview(track_id: str, request: Request,
-                         file: UploadFile = File(...),
-                         solo_si_falta: int = 0):
+def upload_preview(track_id: str, request: Request,
+                   file: UploadFile = File(...),
+                   solo_si_falta: int = 0):
     """
     Recibe un snippet MP3 desde un engine local o desde el cliente Flutter
     y lo guarda en PREVIEWS_DIR para que el resto de dispositivos puedan
@@ -199,7 +180,7 @@ async def upload_preview(track_id: str, request: Request,
         `/previews/check` dice que falta. Hasta ese día un curl sin nada lo
         cambiaba, y con cualquier cosa dentro.
       - **Tiene que parecer un MP3** (`parece_mp3`).
-      - **Se lee por bloques**, con el tope de 500 KB.
+      - **No se lee más del tope** (500 KB).
       - **No se guarda uno NUEVO sin sitio en el disco** (`hay_sitio_en_disco`,
         507): el id es cualquier cadena hexadecimal, así que sin eso se podía
         llenar `/data`, que es donde viven las dos bases de datos. El cliente
@@ -213,8 +194,7 @@ async def upload_preview(track_id: str, request: Request,
 
     quien = None
     if not solo_si_falta:
-        quien = await run_in_threadpool(
-            dispositivo_del_token, request.headers.get("X-Device-Token", ""))
+        quien = dispositivo_del_token(request.headers.get("X-Device-Token", ""))
         if not quien:
             solo_si_falta = 1
 
@@ -223,7 +203,11 @@ async def upload_preview(track_id: str, request: Request,
     if solo_si_falta and habia:
         return {"status": "exists", "track_id": safe_id}
 
-    content = await _leer_con_tope(file, MAX_PREVIEW_BYTES)
+    # Un byte más del tope basta para saber que se pasa: leerlo entero sería
+    # traer a memoria lo que mande cualquiera.
+    content = file.file.read(MAX_PREVIEW_BYTES + 1)
+    if len(content) > MAX_PREVIEW_BYTES:
+        raise HTTPException(400, "Archivo demasiado grande")
     if len(content) < _MIN_PREVIEW_BYTES:
         raise HTTPException(400, "Archivo demasiado pequeño")
     if not parece_mp3(content):
@@ -235,10 +219,16 @@ async def upload_preview(track_id: str, request: Request,
         raise HTTPException(507, "Sin espacio para previews nuevos")
 
     # Atómico: quien lo esté sirviendo ve el de antes o el nuevo, nunca medio.
-    tmp_path = f"{preview_path}.tmp"
-    with open(tmp_path, 'wb') as f:
-        f.write(content)
-    os.replace(tmp_path, preview_path)
+    # Con un temporal PROPIO: dos subidas del mismo a la vez con uno fijo se
+    # lo quitan una a otra.
+    tmp_path = f"{preview_path}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, 'wb') as f:
+            f.write(content)
+        os.replace(tmp_path, preview_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
     if habia:
         logger.info(f"[Preview] {safe_id} pisado por {quien}")
 

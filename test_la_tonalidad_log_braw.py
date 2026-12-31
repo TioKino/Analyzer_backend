@@ -108,16 +108,16 @@ def test_los_dos_caminos_dan_la_misma_tonalidad_y_el_mismo_croma():
     assert np.abs(a - b).max() < 0.005
 
 
-def test_una_sola_cuenta_en_los_tres_sitios():
-    """El corto (`analyze_audio`), /identify y el de trozos llaman a la misma
-    función, y no queda ningún Krumhansl suelto calculando una tonalidad (los
+def test_una_sola_cuenta_en_los_dos_caminos():
+    """El corto (`analyze_audio`) y el de trozos llaman a la misma función
+    (/identify ya no mide nada, desde el 2026-12-27), y no queda ningún Krumhansl suelto calculando una tonalidad (los
     números de sus perfiles solo viven en `tonalidad.PERFILES`, para la
     sombra)."""
     with open('main.py', encoding='utf-8') as fh:
         main_src = fh.read()
     with open('chunked_analyzer.py', encoding='utf-8') as fh:
         trozos_src = fh.read()
-    assert main_src.count('tonalidad_del_audio(') == 2      # corto e /identify
+    assert main_src.count('tonalidad_del_audio(') == 1
     assert 'tonalidad_del_croma_log(croma_log_de_piezas(' in trozos_src
     for src in (main_src, trozos_src):
         assert '6.35, 2.23, 3.48' not in src
@@ -126,12 +126,9 @@ def test_una_sola_cuenta_en_los_tres_sitios():
 
 def test_el_analisis_dice_con_que_metodo_salio():
     """La sombra y la puesta al día separan el croma de antes (lineal) del de
-    hoy por este campo. Va en los dos `AnalysisResult` (CLAUDE.md: el que
-    devuelve /analyze es el de main.py)."""
+    hoy por este campo."""
     import main
-    import models
     assert 'tonalidad_metodo' in main.AnalysisResult.model_fields
-    assert 'tonalidad_metodo' in models.AnalysisResult.model_fields
     with open('main.py', encoding='utf-8') as fh:
         src = fh.read()
     assert 'tonalidad_metodo=tonalidad_metodo,' in src            # el corto

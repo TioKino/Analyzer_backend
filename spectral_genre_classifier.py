@@ -257,27 +257,3 @@ def classify_genre_advanced(bpm: float, energy: float, has_bass: bool,
             best_genre = genre
 
     return best_genre if best_genre is not None else _energy_fallback(f)
-
-
-def get_genre_characteristics(genre: str) -> dict:
-    """
-    Retorna las características típicas de un género.
-    Útil para sugerencias y validación.
-    """
-    characteristics = {
-        'Techno': {'bpm_range': (120, 140), 'energy': 'high', 'bass': True},
-        'House': {'bpm_range': (118, 130), 'energy': 'medium-high', 'bass': True},
-        'Trance': {'bpm_range': (130, 150), 'energy': 'high', 'melodic': True},
-        'Drum & Bass': {'bpm_range': (160, 180), 'energy': 'high', 'bass': True},
-        'Dubstep': {'bpm_range': (140, 150), 'energy': 'high', 'bass': True},
-        'Hip Hop': {'bpm_range': (70, 100), 'energy': 'medium', 'bass': True},
-        'Trap': {'bpm_range': (130, 170), 'energy': 'medium-high', 'bass': True},
-        'Reggaeton': {'bpm_range': (90, 100), 'energy': 'medium-high', 'bass': True},
-        'Pop': {'bpm_range': (100, 130), 'energy': 'medium', 'melodic': True},
-        'Rock': {'bpm_range': (100, 140), 'energy': 'high', 'distortion': True},
-        'Metal': {'bpm_range': (100, 200), 'energy': 'very_high', 'distortion': True},
-        'Jazz': {'bpm_range': (80, 200), 'energy': 'variable', 'melodic': True},
-        'Ambient': {'bpm_range': (60, 100), 'energy': 'low', 'melodic': True},
-    }
-
-    return characteristics.get(genre, {'bpm_range': (60, 200), 'energy': 'variable'})

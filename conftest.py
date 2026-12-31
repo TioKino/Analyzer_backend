@@ -36,6 +36,12 @@ os.environ.setdefault('BASE_URL', 'http://localhost:8000')
 # tiempo. Se fija con setdefault para que quien quiera apuntar a una BD
 # concreta pueda hacerlo desde fuera (`SYNC_DB_PATH=... pytest`).
 _TEST_TMP = tempfile.mkdtemp(prefix="djanalyzer-tests-")
+if os.environ.get('PYTEST_XDIST_WORKER'):
+    # `pytest -n 4`: cada proceso hereda las rutas que puso el primero y
+    # abrirían todos la MISMA base («database is locked» al colectar).
+    for _v in ('SYNC_DB_PATH', 'DATABASE_PATH', 'PREVIEWS_DIR',
+               'ARTWORK_CACHE_DIR', 'FPCALC_CACHE_DIR'):
+        os.environ.pop(_v, None)
 os.environ.setdefault('SYNC_DB_PATH', os.path.join(_TEST_TMP, 'sync.db'))
 os.environ.setdefault('DATABASE_PATH', os.path.join(_TEST_TMP, 'analysis.db'))
 os.environ.setdefault('PREVIEWS_DIR', os.path.join(_TEST_TMP, 'previews'))
@@ -57,6 +63,20 @@ def _panel_admin_calcula_al_pedir(monkeypatch):
         yield
         return
     monkeypatch.setattr(ap, "CALCULAR_AL_PEDIR", True)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _cada_prueba_con_su_cupo():
+    """Los límites por IP viven en memoria y aquí todas las pruebas son la misma
+    IP: según lo deprisa que fuera la suite, una se encontraba gastado el minuto
+    de las de antes (un 429 en Actions, y en verde en local)."""
+    validation = sys.modules.get('validation')
+    if validation is not None:
+        for modulo in (validation, sys.modules.get('routes.community')):
+            for limite in list(vars(modulo).values()) if modulo else ():
+                if isinstance(limite, validation.RateLimiter):
+                    limite._backend = limite._create_backend()
     yield
 
 

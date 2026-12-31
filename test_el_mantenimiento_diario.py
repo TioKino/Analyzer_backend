@@ -80,6 +80,9 @@ class _Db:
     def __init__(self):
         self.args = None
 
+    def quitar_rutas_de_los_errores(self):
+        return 0
+
     def prune_old_errors(self, days, only_resolved):
         self.args = (days, only_resolved)
         return 3

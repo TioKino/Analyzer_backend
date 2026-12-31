@@ -40,6 +40,8 @@ import threading
 import time
 from collections import OrderedDict
 
+from audio_helpers import ffmpeg_bin
+
 logger = logging.getLogger(__name__)
 
 # ============================================================================
@@ -408,12 +410,11 @@ def _transcodificar_a_wav(file_path, timeout):
     `-nostdin` porque ffmpeg se come stdin si puede y aqui corre dentro de una
     peticion; `-v error` para que su ruido no se confunda con el nuestro.
     """
-    ffmpeg_bin = os.environ.get('FFMPEG_BIN', 'ffmpeg')
     fd, destino = tempfile.mkstemp(suffix='.wav', prefix='fpcalc_')
     os.close(fd)
     try:
         out = subprocess.run(
-            [ffmpeg_bin, '-nostdin', '-v', 'error', '-y',
+            [ffmpeg_bin(), '-nostdin', '-v', 'error', '-y',
              '-i', file_path, '-ac', '1', '-ar', '16000', destino],
             capture_output=True, text=True, timeout=timeout,
         )
@@ -690,3 +691,40 @@ def hamming_distance(fp_a, fp_b):
 def fingerprints_match(fp_a, fp_b, threshold=MATCH_THRESHOLD):
     """True si dos fingerprints son el MISMO audio (Hamming < threshold)."""
     return hamming_distance(fp_a, fp_b) < threshold
+
+
+# ── Descartar rápido ─────────────────────────────────────────
+#
+# Con 150.000 huellas, cada tema nuevo se comparaba ENTERO con unos 4.700 (los
+# de su misma duración ± 2,5 s): más de un segundo de CPU por análisis. Dos
+# canciones distintas difieren en la mitad de los bits, así que basta con mirar
+# unos cuantos valores repartidos para saber que no son la misma.
+_MUESTRA = 256
+# Un mismo audio está por debajo de MATCH_THRESHOLD (0,15); dos distintos, en
+# 0,5. Con 256 valores (8.192 bits) la muestra se desvía centésimas.
+_DESCARTE = 0.28
+
+
+def las_que_pueden_ser(query, candidatas):
+    """De [candidatas] (arrays), los índices de las que pueden ser el mismo
+    audio que [query], con las mismas alineaciones que `hamming_distance`. No
+    decide: a las que quedan se les mide la distancia entera."""
+    if not _NUMPY_OK or not isinstance(query, _np.ndarray):
+        return list(range(len(candidatas)))
+    s = _MAX_ALIGN_SHIFT
+    m = int(len(query) * 0.9)
+    if m < 2 * s + _MUESTRA:
+        return list(range(len(candidatas)))
+    # Una bastante más corta (un fichero cortado) no llega a la muestra: esa se
+    # compara entera.
+    quedan = [i for i, c in enumerate(candidatas) if len(c) < m]
+    largas = [i for i, c in enumerate(candidatas) if len(c) >= m]
+    if largas:
+        idx = _np.linspace(s, m - s - 1, _MUESTRA).astype(_np.int64)
+        b = _np.stack([candidatas[i][idx] for i in largas])
+        mejor = _np.full(len(largas), 1.0)
+        for shift in range(-s, s + 1):
+            bits = _POPCOUNT8[(b ^ query[idx + shift]).view(_np.uint8)]
+            mejor = _np.minimum(mejor, bits.sum(axis=1) / (32.0 * _MUESTRA))
+        quedan += [i for i, d in zip(largas, mejor) if d <= _DESCARTE]
+    return sorted(quedan)

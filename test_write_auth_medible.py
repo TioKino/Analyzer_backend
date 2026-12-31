@@ -20,6 +20,8 @@ import os
 import sqlite3
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 _AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -116,12 +118,34 @@ def test_el_desglose_por_endpoint_permite_cerrar_de_uno_en_uno(tmp_path):
 # EL CABLEADO
 # ============================================================================
 
-def test_se_cuentan_LOS_DOS_casos():
+@pytest.fixture()
+def contadas(monkeypatch):
+    """Una app con el secreto puesto y lo que se apunta de cada escritura."""
+    import main
+
+    monkeypatch.setattr(main, '_WRITE_AUTH_SECRET', 'secreto')
+    monkeypatch.setattr(main, '_write_signature_ok',
+                        lambda cuerpo, firma, hora: firma == 'buena')
+    apuntadas = []
+    monkeypatch.setattr(main, '_record_write_auth',
+                        lambda firmada, ruta: apuntadas.append((firmada, ruta)))
+    from fastapi.testclient import TestClient
+
+    cliente = TestClient(main.app)
+
+    def mandar(firma=None):
+        return cliente.post(
+            '/cache-analysis', json={'fingerprint': 'a' * 32, 'bpm': 128},
+            headers={'X-Signature': firma} if firma else {}).status_code
+    return mandar, apuntadas
+
+
+def test_se_cuentan_LOS_DOS_casos(contadas):
     """Contar solo las sin firmar daria un numero sin denominador: 40 sin
     firmar no dice nada si no sabes si el total son 45 o 45.000."""
-    src = _src('main.py')
-    assert '_record_write_auth(True, request.url.path)' in src
-    assert '_record_write_auth(False, request.url.path)' in src
+    mandar, apuntadas = contadas
+    assert mandar('buena') == 200 and mandar() == 200
+    assert apuntadas == [(True, '/cache-analysis'), (False, '/cache-analysis')]
 
 
 def test_contar_no_puede_tumbar_la_escritura():
@@ -134,17 +158,13 @@ def test_contar_no_puede_tumbar_la_escritura():
     assert 'except Exception:' in fn
 
 
-def test_el_rechazo_por_firma_INVALIDA_no_se_cuenta_como_valido():
+def test_el_rechazo_por_firma_INVALIDA_no_se_cuenta(contadas):
     """Una firma que viene y es incorrecta lanza 401 ANTES de contar: sumarla
     a `signed` inflaria la adopcion con intentos fallidos y adelantaria la
     fase 2."""
-    src = _src('main.py')
-    i = src.index('raise HTTPException(401, "Invalid signature")')
-    j = src.index('_record_write_auth(True', i)
-    entre = src[i:j]
-    assert 'return True' not in entre.split('\n')[0]
-    # El registro va DESPUES del raise, no antes.
-    assert j > i
+    mandar, apuntadas = contadas
+    assert mandar('mala') == 401
+    assert apuntadas == []
 
 
 def test_el_panel_lo_expone():

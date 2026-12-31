@@ -304,3 +304,112 @@ def test_restaurar_tras_borrar_los_datos_lo_pide_a_revenuecat(
     assert _aviso(client, "TRANSFER", c_vieja, transferred_from=[c_vieja],
                   transferred_to=[c_otra]) == "traspaso:0:sin_revenuecat"
     assert not _es_pro(otra)
+
+
+# ── Avisos que no llegan en orden, o que hay que repetir (2026-12-26) ────────
+
+_T0 = 1766000000000  # cuándo compró
+
+
+def _cuando(minutos):
+    return _T0 + minutos * 60_000
+
+
+def test_una_compra_que_llega_tarde_no_deshace_la_devolucion(client):
+    pc = _uid("pc")
+    cuenta, _ = _registrar(client, pc)
+    _aviso(client, "NON_RENEWING_PURCHASE", cuenta,
+           event_timestamp_ms=_cuando(0))
+    assert _es_pro(pc)
+    _aviso(client, "CANCELLATION", cuenta, cancel_reason="CUSTOMER_SUPPORT",
+           event_timestamp_ms=_cuando(30))
+    assert not _es_pro(pc)
+    # El reintento de un aviso de la compra, con otro id.
+    assert _aviso(client, "NON_RENEWING_PURCHASE", cuenta,
+                  event_timestamp_ms=_cuando(1)) == "llega_tarde"
+    assert not _es_pro(pc), "se le devolvió el dinero"
+    # Apple anula la devolución (REFUND_REVERSED): vuelve a ser suyo.
+    assert _aviso(client, "REFUND_REVERSED", cuenta,
+                  event_timestamp_ms=_cuando(60)) == "concedido"
+    assert _es_pro(pc)
+
+
+def test_la_devolucion_puede_llegar_antes_que_la_compra(client):
+    pc = _uid("pc")
+    cuenta, _ = _registrar(client, pc)
+    assert _aviso(client, "CANCELLATION", cuenta,
+                  cancel_reason="CUSTOMER_SUPPORT",
+                  event_timestamp_ms=_cuando(30)) == "devuelto:0"
+    assert _aviso(client, "NON_RENEWING_PURCHASE", cuenta,
+                  event_timestamp_ms=_cuando(0)) == "llega_tarde"
+    assert not _es_pro(pc)
+
+
+def test_una_renovacion_que_llega_tarde_no_acorta(client):
+    pc = _uid("pc")
+    cuenta, _ = _registrar(client, pc)
+    _aviso(client, "RENEWAL", cuenta, expiration_at_ms=4102444800000,
+           event_timestamp_ms=_cuando(100))
+    _aviso(client, "INITIAL_PURCHASE", cuenta, expiration_at_ms=1700000000000,
+           event_timestamp_ms=_cuando(0))
+    assert _es_pro(pc)
+
+
+@pytest.mark.parametrize("variable,valor,antes,extra", [
+    ("PRO_ACEPTA_SANDBOX", "1", "sandbox_ignorado", {"environment": "SANDBOX"}),
+    ("PRO_ENTITLEMENT", "Pro Fundador", "otro_derecho",
+     {"entitlement_ids": ["Pro Fundador"]}),
+])
+def test_un_aviso_ignorado_por_una_variable_se_puede_reenviar(
+        client, monkeypatch, variable, valor, antes, extra):
+    """El paso 6 de la lista de `PAYWALL.md`: probar en sandbox, ver que se
+    ignora, encender la variable y reenviarlo desde RevenueCat."""
+    pc = _uid("pc")
+    cuenta, _ = _registrar(client, pc)
+    ev = {"id": uuid.uuid4().hex, **extra}
+    assert _aviso(client, "NON_RENEWING_PURCHASE", cuenta, **ev) == antes
+    monkeypatch.setenv(variable, valor)
+    assert _aviso(client, "NON_RENEWING_PURCHASE", cuenta, **ev) == "concedido"
+    assert _es_pro(pc)
+    assert _aviso(client, "NON_RENEWING_PURCHASE", cuenta, **ev) == "repetido"
+
+
+def test_un_traspaso_sin_respuesta_de_revenuecat_se_reintenta(
+        client, monkeypatch):
+    import pro
+    pc = _uid("pc")
+    cuenta, _ = _registrar(client, pc)
+    monkeypatch.setenv("REVENUECAT_API_KEY", "sk_de_mentira")
+    monkeypatch.setattr(pro, "_pedir_a_revenuecat", lambda c: None)
+    evento = {"id": uuid.uuid4().hex, "type": "TRANSFER",
+              "transferred_from": [_uid("vieja")], "transferred_to": [cuenta],
+              "store": "APP_STORE", "environment": "PRODUCTION"}
+
+    def manda():
+        return client.post("/pro/revenuecat", json={"event": evento},
+                           headers={"Authorization": _AUTH})
+    assert manda().status_code == 503, "RevenueCat lo vuelve a mandar"
+    assert not _es_pro(pc)
+    monkeypatch.setattr(pro, "_pedir_a_revenuecat", lambda c: {
+        "entitlements": {"pro": {"product_identifier": "fundador",
+                                 "purchase_date": "2026-12-01T00:00:00Z"}},
+        "non_subscriptions": {"fundador": [{"store_transaction_id":
+                                            _uid("tx"), "store": "app_store"}]}})
+    r = manda()
+    assert r.status_code == 200 and r.json()["resultado"].endswith("rehecha")
+    assert _es_pro(pc)
+
+
+def test_la_tabla_de_antes_gana_su_columna():
+    import sqlite3
+    import pro
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE pro_compras (compra_id TEXT PRIMARY KEY,"
+                 " user_id TEXT NOT NULL, app_user_id TEXT NOT NULL, producto"
+                 " TEXT, tienda TEXT, entorno TEXT, comprada_at TEXT, caduca_at"
+                 " TEXT, revocada_at TEXT, nota TEXT, actualizada_at TEXT NOT"
+                 " NULL)")
+    pro.init_tables(conn)
+    pro.init_tables(conn)
+    assert "evento_at" in {f[1] for f in conn.execute(
+        "PRAGMA table_info(pro_compras)")}

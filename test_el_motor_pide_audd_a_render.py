@@ -298,13 +298,19 @@ class TestElCupoLlenoNoEsNoLoConoce:
         audd_helper.post_a_audd(str(trozo), {"api_token": ""}, 30, via="analyze")
         assert audd_helper.cupo_de_render_lleno() is True
 
-    def test_y_limpiar_metadata_lo_dice_como_cupo(self):
-        import inspect
+    @pytest.mark.parametrize("nombre", [("", ""), ("Adam Beyer", "Your Mind")])
+    def test_y_limpiar_metadata_lo_dice_como_cupo(self, monkeypatch, nombre):
+        """También con un nombre limpio: con el cupo lleno AudD no miró el
+        tema, y el cliente lo daría por «ya estaba bien» para siempre."""
         import main
-        fuente = inspect.getsource(main)
-        bloque = fuente.split("if force_audd and AUDD_AUTO_ENABLED and hay_audd(AUDD_API_TOKEN):")[1][:1500]
-        assert "cupo_de_render_lleno()" in bloque
-        assert "result.audd_daily_cap_reached = True" in bloque
+        monkeypatch.setattr(main, "IS_LOCAL_ENGINE", True)
+        monkeypatch.setattr(main, "AUDD_API_TOKEN", "")
+        monkeypatch.setattr(main, "cupo_de_render_lleno", lambda: True)
+        r = main.AnalysisResult(bpm=128.0, duration=200.0, artist=nombre[0],
+                                title=nombre[1])
+        main._por_que_no_corrio_audd(
+            r, main._Subida("x.mp3", None, None, True), "f" * 32)
+        assert r.audd_daily_cap_reached and r.audd_skipped_reason
 
 
 class TestConElCupoLlenoNoSeSubeNada:
@@ -325,13 +331,3 @@ class TestConElCupoLlenoNoSeSubeNada:
 
         assert r.status_code == 429
         assert llamadas == []
-
-    def test_limpiar_lo_dice_tambien_con_un_nombre_limpio(self):
-        """Con el cupo lleno AudD no miró el tema: si el nombre ya era limpio,
-        el cliente lo daría por «ya estaba bien» y no lo volvería a intentar."""
-        import inspect
-        import main
-        bloque = inspect.getsource(main).split(
-            "if force_audd and AUDD_AUTO_ENABLED and hay_audd(AUDD_API_TOKEN):")[1][:900]
-        condicion = bloque.split("cupo_de_render_lleno()):")[0]
-        assert "is_garbage_metadata" not in condicion.split("from audd_helper import cupo_de_render_lleno")[1]

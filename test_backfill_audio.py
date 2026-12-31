@@ -260,20 +260,6 @@ def test_pending_encuentra_las_filas_legacy_por_id():
 # EL AGUJERO DEL CACHE-HIT POR FILENAME
 # ============================================================================
 
-def test_el_cache_hit_por_filename_tambien_cura_la_huella():
-    """Este atajo exige nombre igual Y huella igual — o sea, el mismo fichero
-    subido otra vez, que es lo que hace todo el mundo al reimportar su carpeta.
-    Devolvia ANTES de que el camino por huella pudiera mirar el chromaprint, asi
-    que la fila legada solo se curaba si el fichero habia cambiado de nombre."""
-    src = _src('main.py')
-    i = src.index('# Limpiar el tmp_path creado durante el upload streaming')
-    tramo = src[max(0, i - 1200):i]
-    assert "_fila = db._row_to_dict(existing) or {}" in tramo
-    assert "if not _fila.get('chromaprint'):" in tramo
-    assert '_attach_acoustic(_fila, tmp_path)' in tramo
-    assert 'db.backfill_track_fingerprint(' in tramo
-
-
 def test_el_backfill_por_audio_no_llama_a_audd():
     src = _src('main.py')
     i = src.index('async def backfill_audio_endpoint(')

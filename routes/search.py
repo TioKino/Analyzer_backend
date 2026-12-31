@@ -1,21 +1,8 @@
 """
 Search, library and single-track endpoints for DJ Analyzer Pro API.
 
-PASO 2 del troceo de main.py (review 2026-06-29). Estos endpoints
-(/search-analyzed, /library/all, /track/{id}) eran inline en
-main.py; aqui se mueven VERBATIM (mismo comportamiento, sin cambio de
-logica) a un router montado con `include_router`. Las dependencias que
-antes eran globales de main.py se inyectan via `init(database, camelot_compatible)`:
-
-  - `db`: la instancia AnalysisDB (analysis.db).
-  - `CAMELOT_COMPATIBLE`: el dict de keys compatibles (vive en
-    similar_tracks_endpoint.py, opcional — si ese modulo no carga,
-    main.py inyecta {}).
-
-A diferencia de los 5 modulos muertos que se borraron en el paso 1
-(#28), ESTE router SI se monta: main.py hace `init(...)` +
-`app.include_router(search_router)` y BORRA los endpoints inline. No hay
-duplicacion stale (la causa del doble incidente de /admin/reset-database).
+PASO 2 del troceo de main.py (review 2026-06-29). main.py hace `init(db)` y
+`app.include_router(search_router)`.
 """
 
 import json
@@ -28,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from validation import sanitize_string, validate_limit
+from validation import mismo_secreto, sanitize_string, validate_limit
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +28,6 @@ def _require_admin(request: Request) -> None:
     (main importa este módulo). En dev sin ADMIN_TOKEN se deja pasar; en
     Render/Railway sin token se falla rápido con 500, igual que el resto.
     """
-    import hmac as _hmac
     import os as _os
 
     token = _os.environ.get('ADMIN_TOKEN', '')
@@ -50,24 +36,19 @@ def _require_admin(request: Request) -> None:
             raise HTTPException(500, "ADMIN_TOKEN required in production")
         return
     auth = request.headers.get('Authorization', '')
-    if not auth.startswith('Bearer ') or not _hmac.compare_digest(auth[7:], token):
+    if not auth.startswith('Bearer ') or not mismo_secreto(auth[7:], token):
         raise HTTPException(401, "Admin token requerido")
 
 
 # ── Dependencias inyectadas desde main.py ────────────────────
 db = None
-CAMELOT_COMPATIBLE = {}
 
 
-def init(database, camelot_compatible=None):
-    """Inyecta la instancia de BD y el mapa Camelot desde main.py.
-
-    Debe llamarse ANTES de `app.include_router(search_router)`.
-    """
-    global db, CAMELOT_COMPATIBLE
+def init(database):
+    """Inyecta la instancia de BD desde main.py. Debe llamarse ANTES de
+    `app.include_router(search_router)`."""
+    global db
     db = database
-    if camelot_compatible is not None:
-        CAMELOT_COMPATIBLE = camelot_compatible
 
 
 # ── Router ───────────────────────────────────────────────────
@@ -254,6 +235,8 @@ def _aplanar(track_dict: Optional[dict]) -> Optional[dict]:
     para el cliente, sin que tenga que re-parsear un blob."""
     if not track_dict:
         return None
+    # Ni el nombre del fichero: es el del último DJ que lo analizó, y esta
+    # ficha la puede pedir cualquiera. Ninguna versión de la app lo lee.
     crudo = track_dict.pop('analysis_json', None)
     if crudo:
         try:
@@ -263,6 +246,7 @@ def _aplanar(track_dict: Optional[dict]) -> Optional[dict]:
         except (json.JSONDecodeError, TypeError) as e:
             logger.warning("analysis_json corrupto en track %s: %s",
                            track_dict.get('id'), e)
+    track_dict.pop('filename', None)
     return track_dict
 
 
@@ -356,7 +340,7 @@ def buscar_analizado(artist: str, title: str,
 
 
 @search_router.get("/search-analyzed")
-async def search_analyzed_track(
+def search_analyzed_track(
     artist: str = Query(..., description="Nombre del artista"),
     title: str = Query(..., description="Titulo del track"),
     isrc: Optional[str] = Query(None, description="ISRC (identidad exacta, opcional)")
@@ -379,12 +363,13 @@ async def search_analyzed_track(
             return {"found": True, "in_collective": True, "track": ficha}
         return {"found": False, "in_collective": False, "track": None}
     except Exception as e:
+        # El texto de la excepción (rutas, SQL) al log, no a quien pregunta.
         logger.error(f"Error en search-analyzed: {e}")
         return {
             "found": False,
             "in_collective": False,
             "track": None,
-            "error": str(e)
+            "error": "Error interno"
         }
 
 # ── POST /search-analyzed/batch — las fichas de un set de una vez ─────────
@@ -458,7 +443,7 @@ async def search_analyzed_batch(lote: LoteDeFichas):
 # ==================== ENDPOINTS DE BIBLIOTECA ====================
 
 @search_router.get("/library/all")
-async def get_all_tracks(request: Request, limit: int = Query(1000, ge=1, le=5000)):
+def get_all_tracks(request: Request, limit: int = Query(1000, ge=1, le=5000)):
     """Volcado completo de la base colectiva. SOLO admin.
 
     Devolvía hasta 5000 tracks con sus fingerprints a cualquiera que llamara.
@@ -476,7 +461,7 @@ async def get_all_tracks(request: Request, limit: int = Query(1000, ge=1, le=500
 
 
 @search_router.delete("/track/{track_id}")
-async def delete_track(track_id: str, request: Request):
+def delete_track(track_id: str, request: Request):
     """Eliminar un track de la base de datos. SOLO admin.
 
     `tracks` es la memoria colectiva COMPARTIDA por todos los usuarios, no la

@@ -21,10 +21,9 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from fastapi.testclient import TestClient
 from main import app, db
-from models import AnalysisResult, KEY_TO_CAMELOT
+from main import AnalysisResult, KEY_TO_CAMELOT
 from validation import (
-    sanitize_string, validate_camelot, validate_key,
-    ValidationError, SimpleRateLimiter,
+    sanitize_string, ValidationError, RateLimiter,
 )
 
 
@@ -208,13 +207,13 @@ class TestA015_RateLimiting:
     """A-015: Rate limiting funciona"""
 
     def test_rate_limiter_blocks_after_limit(self):
-        limiter = SimpleRateLimiter(max_requests=5)
+        limiter = RateLimiter(max_requests=5)
         for _ in range(5):
             limiter.is_allowed("test-client-flood")
         assert limiter.is_allowed("test-client-flood") is False
 
     def test_different_clients_independent(self):
-        limiter = SimpleRateLimiter(max_requests=3)
+        limiter = RateLimiter(max_requests=3)
         for _ in range(3):
             limiter.is_allowed("client-A")
         assert limiter.is_allowed("client-A") is False
@@ -241,9 +240,13 @@ class TestA017_AdminAuthTimingAttack:
         # compare_digest y no `==`. Un test de wall-clock seria flaky en CI.
         import inspect
         from main import _verify_admin_bearer
+        from validation import mismo_secreto
         src = inspect.getsource(_verify_admin_bearer)
-        assert "hmac.compare_digest" in src, (
-            "_verify_admin_bearer debe usar hmac.compare_digest para evitar "
+        assert "mismo_secreto(" in src, (
+            "_verify_admin_bearer debe comparar con validation.mismo_secreto"
+        )
+        assert "hmac.compare_digest" in inspect.getsource(mismo_secreto), (
+            "mismo_secreto debe usar hmac.compare_digest para evitar "
             "timing attacks contra ADMIN_TOKEN"
         )
         assert " == ADMIN_TOKEN" not in src and "ADMIN_TOKEN ==" not in src, (
@@ -332,17 +335,6 @@ class TestR001_TodoElRepoParsea:
         assert not culpables, f"comillas tipogr\u00e1ficas en: {', '.join(culpables)}"
 
 
-class TestR003_CollectiveDBSearch:
-    """R-003: search_collective_db no da 'no such column' SQLite error"""
-
-    def test_collective_search_no_column_error(self, seed_track):
-        """Busca en BD colectiva sin error de columna inexistente"""
-        from main import search_collective_db
-        # Must not raise sqlite3.OperationalError about missing columns
-        result = search_collective_db("Deadmau5", "Strobe")
-        assert result is not None or result is None  # Any result is fine, just no crash
-
-
 class TestR004_CachedAnalysisExtraFields:
     """R-004: AnalysisResult con campos extra no crashea"""
 
@@ -367,8 +359,9 @@ class TestR004_CachedAnalysisExtraFields:
         assert result.bpm == 128.0
         assert result.genre == "Techno"
 
-    def test_model_config_extra_ignore(self):
-        assert AnalysisResult.model_config.get("extra") == "ignore"
+    def test_un_campo_que_no_conoce_se_ignora(self):
+        assert AnalysisResult(
+            duration=300.0, bpm=128.0, campo_de_otra_version=1).bpm == 128.0
 
 
 class TestR005_CommunityCuesTable:

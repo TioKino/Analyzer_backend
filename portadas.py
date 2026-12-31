@@ -39,6 +39,10 @@ CALIDAD = 85
 # Por debajo de esto no vale la pena abrirla (ya es pequeña).
 BYTES_MIN = 60 * 1024
 _EXTS = ('jpg', 'jpeg', 'png', 'webp', 'gif')
+# Más de esto no se abre: 40 MP en memoria son 120 MB, y una imagen de colores
+# planos los ocupa con un fichero de unos KB. Un JPEG se libra: se lee ya
+# reducido (`draft`).
+MAX_PIXELES = 40_000_000
 # Lo único que Pillow puede abrir aquí (ver `reducir`).
 _FORMATOS_PIL = ('JPEG', 'PNG', 'WEBP', 'GIF')
 
@@ -59,6 +63,10 @@ def reducir(datos: bytes) -> Optional[bytes]:
             # Un JPEG que ya cabe no se recomprime: perdería calidad cada vez
             # que pasara la pasada, y no hay nada que ganar.
             if img.format == 'JPEG' and max(img.size) <= LADO_MAX:
+                return None
+            if img.format == 'JPEG':
+                img.draft('RGB', (LADO_MAX * 2, LADO_MAX * 2))
+            if img.size[0] * img.size[1] > MAX_PIXELES:
                 return None
             img.load()
             if img.mode in ('RGBA', 'LA') or (

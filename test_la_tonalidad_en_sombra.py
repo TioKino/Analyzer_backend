@@ -179,12 +179,9 @@ def test_sale_en_el_panel():
 
 
 def test_analyze_devuelve_el_croma():
-    """El `AnalysisResult` que devuelve /analyze es el de main.py: un campo
-    que solo esté en el de models.py revienta al asignarlo (CLAUDE.md)."""
+    """Un campo que le falta revienta al asignarlo (Pydantic v2)."""
     import main
-    import models
     assert 'croma' in main.AnalysisResult.model_fields
-    assert 'croma' in models.AnalysisResult.model_fields
 
 
 def _la_menor_hoy():

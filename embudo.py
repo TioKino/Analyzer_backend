@@ -140,6 +140,18 @@ def _entero(v) -> int:
         return 0
 
 
+def temas_que_entraron(props: dict) -> int:
+    """Los temas que dejó en la biblioteca un `import_completed` (pura).
+
+    Manda `ok`, los que entraron. El móvil de hasta la 2.11.0 solo mandaba
+    `total` (los ficheros elegidos), así que se usa si `ok` no viene. Desde la
+    2.11.1 manda los dos: mirar cualquiera de ellos daba por bueno un import
+    en el que fallaron todos."""
+    if props.get("ok") is not None:
+        return _entero(props.get("ok"))
+    return _entero(props.get("total"))
+
+
 def hechos_del_evento(nombre: str, props: dict, dia: str, d0: str) -> Set[str]:
     """Lo que un evento dice que el aparato hizo (pura, para los tests)."""
     h: Set[str] = set()
@@ -154,9 +166,7 @@ def hechos_del_evento(nombre: str, props: dict, dia: str, d0: str) -> Set[str]:
         h.add(nombre)
     elif nombre == "import_completed":
         h.add("import_completed")
-        # El escritorio manda `ok` (los que entraron) y el móvil `total` (los
-        # ficheros del import, que solo se emite con alguno).
-        if _entero(props.get("ok")) > 0 or _entero(props.get("total")) > 0:
+        if temas_que_entraron(props) > 0:
             h.add("import_con_temas")
     elif nombre == "listen_result":
         h.add("escucho")

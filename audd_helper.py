@@ -88,6 +88,48 @@ def hay_audd(api_token: Optional[str]) -> bool:
     return bool(api_token) or es_motor_local()
 
 
+class AuddNoContesta(Exception):
+    """AudD NO ha mirado el audio: está caído, no se llega a él o la cuenta no
+    puede seguir preguntando (sin saldo, cupo lleno).
+
+    No es «no lo conoce» ni «el audio está mal». Hasta el 2026-12-27 las tres
+    salían igual: en Escuchar, tres intentos seguidos y «acerca el micro»; y en
+    un análisis, siete días sin volver a preguntar por ese tema."""
+
+
+def _es_de_la_cuenta(codigo) -> bool:
+    """Los errores de AudD que no son del audio: 9xx (la clave o el límite) y
+    19 (petición bloqueada)."""
+    try:
+        codigo = int(codigo)
+    except (TypeError, ValueError):
+        return False
+    return codigo == 19 or 900 <= codigo <= 999
+
+
+def lo_que_dijo_audd(r: requests.Response) -> Tuple[Optional[Dict], bool]:
+    """(tema o None, si pudo sacar la huella del audio), de la respuesta HTTP
+    de AudD o de Render en su nombre. `AuddNoContesta` si no lo ha mirado."""
+    if r.status_code != 200:
+        raise AuddNoContesta(f'HTTP {r.status_code}')
+    try:
+        datos = r.json()
+    except ValueError:
+        datos = None
+    if not isinstance(datos, dict):
+        raise AuddNoContesta('respuesta sin JSON')
+    if datos.get('status') != 'success':
+        error = datos.get('error')
+        error = error if isinstance(error, dict) else {}
+        # Los mensajes de AudD llevan ~500 caracteres de enlaces y ayuda.
+        texto = str(error.get('error_message') or '').split('.')[0][:140]
+        if _es_de_la_cuenta(error.get('error_code')):
+            raise AuddNoContesta(f"error {error['error_code']}: {texto}")
+        logger.info(f'[AudD] no pudo sacar la huella: {texto}')
+        return None, False
+    return datos.get('result') or None, True
+
+
 def _url_de_render() -> str:
     return os.environ.get('RENDER_BACKEND_URL',
                           'https://dj-analyzer-api.onrender.com').rstrip('/')
@@ -261,7 +303,8 @@ def should_trigger_audd(
 def call_audd(file_path: str, api_token: str, timeout: int = 30) -> Optional[Dict]:
     """Llama a AudD con un fragmento de 20s desde 0:30 del track.
 
-    Devuelve track_data crudo o None si no se identifica.
+    Devuelve track_data crudo o None si no se identifica. `AuddNoContesta` si
+    no ha llegado a mirarlo.
     """
     if not hay_audd(api_token):
         # Antes silencioso — el operador podia tener AUDD_AUTO_ENABLED=true
@@ -337,30 +380,16 @@ def call_audd(file_path: str, api_token: str, timeout: int = 30) -> Optional[Dic
              'return': 'spotify,deezer,apple_music,musicbrainz'},
             timeout, via='analyze')
 
-        if response.status_code != 200:
-            logger.warning(f"[AudD-auto] HTTP {response.status_code}")
-            return None
-
-        try:
-            data = response.json()
-        except ValueError as e:
-            logger.warning(f"[AudD-auto] respuesta no es JSON: {e}")
-            return None
-        if data.get('status') != 'success':
-            err = data.get('error', {}).get('error_message', 'unknown')
-            # Truncamos: AudD devuelve mensajes de ~500 chars con links.
-            logger.info(f"[AudD-auto] API rechazo: {(err or '').split('.')[0][:120]}")
-            return None
-
-        track = data.get('result')
+        track, _ = lo_que_dijo_audd(response)
         if not track:
             logger.info("[AudD-auto] no match")
         return track
 
-    except (ImportError, OSError, requests.RequestException, ValueError) as e:
-        # Timeouts y errores de red contra api.audd.io son esperados (servicio
-        # externo, no bug nuestro). Mantenemos el log para diagnostico pero
-        # como warning para no disparar alertas en el panel admin.
+    except requests.RequestException as e:
+        # Antes que OSError, que es su madre. Un corte de red contra
+        # api.audd.io es esperado (servicio externo, no bug nuestro).
+        raise AuddNoContesta(type(e).__name__) from e
+    except (ImportError, OSError, ValueError) as e:
         logger.warning(f"[AudD-auto] {type(e).__name__}: {e}")
         return None
     finally:
@@ -454,6 +483,8 @@ def enrich_with_audd_if_needed(
     cap y los limites de duracion siguen respetandose.
 
     Returns: track_data dict (con artist/title/label/release_date/...) o None.
+    `AuddNoContesta` si se le preguntó y no contestó: no se apunta, así que ni
+    cuenta como gasto ni deja el tema en espera una semana.
     """
     if not hay_audd(api_token):
         return None

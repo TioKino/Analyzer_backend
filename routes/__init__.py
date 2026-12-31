@@ -22,7 +22,7 @@ Modulos VIVOS (todos montados via include_router en main.py):
 
 QUE SE QUEDA INLINE EN main.py (decision firme 2026-06-29 — NO trocear):
   - Nucleo de analisis: /analyze, /identify, /recognize, /cache-analysis,
-    /correction + sus ~15 helpers (try_bpm_double_half, search_collective_db,
+    /correction + sus ~15 helpers (try_bpm_double_half,
     _is_analysis_current, enriquecimiento AudD/artwork...). Es UNA unidad
     fuertemente acoplada (la logica DSP real); trocearla no es un code-move
     mecanico sino cirugia del motor. Si algun dia se hace, extraer PRIMERO los

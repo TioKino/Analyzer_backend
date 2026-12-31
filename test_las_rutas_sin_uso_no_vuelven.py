@@ -122,6 +122,9 @@ RUTAS_PUBLICAS = {
     "POST /sync/publish",
     "GET /sync/pull/{device_id}",
     "POST /sync/push",
+    # El aparato confirma lo que ha aplicado de una descarga (2026-12-25):
+    # como el resto de /sync, firmada, con su X-Device-Token y en un hilo.
+    "POST /sync/recibido",
     "POST /sync/register",
     "GET /sync/status",
     "DELETE /track/{track_id}",

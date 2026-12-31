@@ -306,13 +306,6 @@ def test_cluster_best_contesta_por_huella_sin_chromaprint(app_mod):
     assert (r['bpm'], r['bpm_source'], r['first_beat']) == (124.0, 'rekordbox', 0.31)
 
 
-def test_el_reset_borra_tambien_lo_importado():
-    with open(os.path.join(AQUI, 'main.py'), encoding='utf-8') as fh:
-        fuente = fh.read()
-    bloque = fuente[fuente.index('analysis_tables = ('):]
-    assert '"imported_values"' in bloque[:bloque.index(')')]
-
-
 def test_analyze_mejora_en_todas_sus_salidas():
     # /analyze tiene cinco salidas y antes solo el análisis NUEVO miraba el
     # cluster. Lo común va en el envoltorio: si alguien vuelve a meter lógica

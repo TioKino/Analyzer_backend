@@ -17,46 +17,68 @@ Uso:
 # bloque del decorador de validacion y se fue con el al borrarlo (2026-08-20).
 from fastapi import HTTPException, Request
 from typing import Optional, Tuple
+import hmac
 import re
 import os
 import shutil
 
 # ============================================================================
+# CREDENCIALES
+# ============================================================================
+
+# Una ruta del ordenador o del móvil de un DJ dentro de un mensaje de error.
+# Llega hasta el FINAL de lo que puede ser ruta: un título lleva comillas,
+# paréntesis y dos puntos, y cortar antes dejaría medio título a la vista.
+_RUTA = re.compile(
+    r"(?<![\w.:/])(?:file://)?"
+    r"(?:(?<=path = ')"
+    r"|content://"
+    r"|/(?:Users|home|root|Volumes|storage|sdcard|data|var|private|mnt|media|run|tmp)/"
+    r"|[A-Za-z]:[\\/]"
+    r"|\\\\(?=[^\\\s]))"
+    r"(?:.*(?='? \(OS Error)|.*(?=: [A-Z])|.+)")
+
+
+def sin_rutas(texto: str) -> str:
+    """[texto] sin las rutas de los ficheros de nadie (`<ruta>.mp3`).
+
+    La app limpia las suyas desde el 2026-12-27; las de antes mandaban la
+    excepción tal cual, con la carpeta del usuario y el nombre del tema, y la
+    política de privacidad dice que eso no se guarda nunca."""
+    def tapada(m) -> str:
+        ext = re.search(r"\.([A-Za-z0-9]{2,4})(['\"]?)$", m.group(0))
+        return "<ruta>" + (f".{ext.group(1).lower()}{ext.group(2)}" if ext else "")
+    return _RUTA.sub(tapada, texto)
+
+
+def mismo_secreto(recibido: Optional[str], esperado: Optional[str]) -> bool:
+    """¿Es [recibido] la credencial [esperado]? En tiempo constante, y con lo
+    que venga en la cabecera.
+
+    `hmac.compare_digest` con dos `str` lanza `TypeError` si alguno lleva algo
+    que no sea ASCII, y una cabecera puede traerlo (Starlette la decodifica en
+    latin-1): hasta el 2026-12-26, una «ñ» en `X-Admin-Secret`, en la firma del
+    sync o en el `Authorization` del aviso de RevenueCat era un 500 en vez de
+    un 401, y un 500 sale en el panel de errores como un fallo nuestro. Sin
+    ninguna de las dos, `False`: una credencial vacía no abre nada.
+
+    Toda comparación de una credencial va por aquí
+    (`test_las_credenciales_aguantan_lo_que_llegue.py`)."""
+    if not recibido or not esperado:
+        return False
+    return hmac.compare_digest(str(recibido).encode('utf-8', 'surrogatepass'),
+                               str(esperado).encode('utf-8', 'surrogatepass'))
+
+
+# ============================================================================
 # CONSTANTES DE VALIDACIÓN
 # ============================================================================
 
-# Límites de archivo
-MAX_FILE_SIZE_MB = 100  # 100 MB máximo
-MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
-ALLOWED_EXTENSIONS = {
-    '.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg',
-    '.aiff', '.aif', '.opus', '.wma',
-}
-ALLOWED_MIME_TYPES = {
-    'audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav',
-    'audio/flac', 'audio/x-flac', 'audio/mp4', 'audio/m4a',
-    'audio/aac', 'audio/ogg',
-    'audio/aiff', 'audio/x-aiff', 'audio/opus', 'audio/x-ms-wma',
-    'application/octet-stream'
-}
-
-# Límites de BPM
-MIN_BPM = 60.0
-MAX_BPM = 200.0
-DEFAULT_MIN_BPM = 70.0
-DEFAULT_MAX_BPM = 180.0
-
-# Límites de energía
-MIN_ENERGY = 1
-MAX_ENERGY = 10
-
 # Límites de strings
 MAX_STRING_LENGTH = 500
-MAX_FILENAME_LENGTH = 255
 
 # Límites de búsqueda
 MAX_SEARCH_LIMIT = 1000
-DEFAULT_SEARCH_LIMIT = 100
 
 # Caracteres peligrosos (allow single quotes for names like "Guns N' Roses")
 DANGEROUS_CHARS = re.compile(r'[<>"`\\]')
@@ -66,21 +88,6 @@ SQL_INJECTION_PATTERNS = re.compile(
     r'(\b(SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+.+\s+SET|DELETE\s+FROM|DROP\s+(TABLE|DATABASE)|UNION\s+SELECT|ALTER\s+TABLE|CREATE\s+TABLE|EXEC\s*\()\b)',
     re.IGNORECASE
 )
-
-# Tonalidades válidas
-VALID_KEYS = {
-    'C', 'C#', 'Db', 'D', 'D#', 'Eb', 'E', 'F', 'F#', 'Gb', 
-    'G', 'G#', 'Ab', 'A', 'A#', 'Bb', 'B',
-    'Cm', 'C#m', 'Dbm', 'Dm', 'D#m', 'Ebm', 'Em', 'Fm', 'F#m', 'Gbm',
-    'Gm', 'G#m', 'Abm', 'Am', 'A#m', 'Bbm', 'Bm'
-}
-
-VALID_CAMELOT = {
-    '1A', '2A', '3A', '4A', '5A', '6A', '7A', '8A', '9A', '10A', '11A', '12A',
-    '1B', '2B', '3B', '4B', '5B', '6B', '7B', '8B', '9B', '10B', '11B', '12B'
-}
-
-VALID_TRACK_TYPES = {'warmup', 'peak', 'peak_time', 'closing', 'builder', 'opener', 'anthem', 'all'}
 
 
 # ============================================================================
@@ -98,105 +105,9 @@ class ValidationError(HTTPException):
 # VALIDACIÓN DE ARCHIVOS
 # ============================================================================
 
-def _is_valid_audio_content(content: bytes, ext: str) -> bool:
-    """Verifica magic bytes del archivo"""
-    if len(content) < 12:
-        return False
-    
-    # Magic bytes comunes
-    magic_bytes = {
-        '.mp3': [
-            b'\xff\xfb',  # MP3 frame sync
-            b'\xff\xfa',
-            b'\xff\xf3',
-            b'\xff\xf2',
-            b'ID3',       # ID3 tag
-        ],
-        '.wav': [b'RIFF'],
-        '.flac': [b'fLaC'],
-        '.m4a': [b'ftyp', b'\x00\x00\x00'],
-        '.aac': [b'\xff\xf1', b'\xff\xf9'],
-        '.ogg': [b'OggS'],
-    }
-    
-    expected = magic_bytes.get(ext, [])
-    if not expected:
-        return True  # No verificar si no tenemos magic bytes
-    
-    header = content[:12]
-    return any(header.startswith(magic) or magic in header[:12] for magic in expected)
-
-
-def sanitize_filename(filename: str) -> str:
-    """Sanitiza nombre de archivo"""
-    if not filename:
-        return ""
-    
-    # Limitar longitud
-    if len(filename) > MAX_FILENAME_LENGTH:
-        ext = os.path.splitext(filename)[1]
-        filename = filename[:MAX_FILENAME_LENGTH - len(ext)] + ext
-    
-    # Eliminar caracteres peligrosos de path
-    filename = os.path.basename(filename)
-    filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', filename)
-    
-    return filename.strip()
-
-
 # ============================================================================
 # VALIDACIÓN DE RANGOS
 # ============================================================================
-
-def validate_bpm_range(
-    min_bpm: Optional[float] = None,
-    max_bpm: Optional[float] = None
-) -> Tuple[float, float]:
-    """
-    Valida y normaliza rango de BPM.
-    
-    Returns:
-        Tuple[float, float]: (min_bpm, max_bpm) validados
-    """
-    min_val = min_bpm if min_bpm is not None else DEFAULT_MIN_BPM
-    max_val = max_bpm if max_bpm is not None else DEFAULT_MAX_BPM
-    
-    # Validar límites
-    if min_val < MIN_BPM:
-        min_val = MIN_BPM
-    if max_val > MAX_BPM:
-        max_val = MAX_BPM
-    
-    # Asegurar orden correcto
-    if min_val > max_val:
-        min_val, max_val = max_val, min_val
-    
-    return min_val, max_val
-
-
-def validate_energy_range(
-    min_energy: Optional[int] = None,
-    max_energy: Optional[int] = None
-) -> Tuple[int, int]:
-    """
-    Valida y normaliza rango de energía.
-    
-    Returns:
-        Tuple[int, int]: (min_energy, max_energy) validados
-    """
-    min_val = min_energy if min_energy is not None else MIN_ENERGY
-    max_val = max_energy if max_energy is not None else MAX_ENERGY
-    
-    # Clamp a límites
-    min_val = max(MIN_ENERGY, min(MAX_ENERGY, min_val))
-    max_val = max(MIN_ENERGY, min(MAX_ENERGY, max_val))
-    
-    # Asegurar orden correcto
-    if min_val > max_val:
-        min_val, max_val = max_val, min_val
-    
-    return min_val, max_val
-
 
 def validate_limit(limit: int, max_limit: int = MAX_SEARCH_LIMIT) -> int:
     """Valida límite de búsqueda"""
@@ -263,70 +174,6 @@ def sanitize_string(
     return value
 
 
-def validate_key(key: str) -> str:
-    """Valida una tonalidad musical"""
-    if not key:
-        raise ValidationError("Tonalidad requerida", "key")
-    
-    key = key.strip()
-    
-    # Normalizar
-    key = key.replace('♯', '#').replace('♭', 'b')
-    key = key.replace(' minor', 'm').replace(' Minor', 'm')
-    key = key.replace(' major', '').replace(' Major', '')
-    
-    if key not in VALID_KEYS:
-        raise ValidationError(
-            f"Tonalidad no válida: {key}. Ejemplos: Am, C, F#m",
-            "key"
-        )
-    
-    return key
-
-
-def validate_camelot(camelot: str) -> str:
-    """Valida una notación Camelot"""
-    if not camelot:
-        raise ValidationError("Camelot requerido", "camelot")
-    
-    camelot = camelot.strip().upper()
-    
-    if camelot not in VALID_CAMELOT:
-        raise ValidationError(
-            f"Camelot no válido: {camelot}. Ejemplos: 8A, 11B",
-            "camelot"
-        )
-    
-    return camelot
-
-
-def validate_track_type(track_type: str) -> str:
-    """Valida tipo de track"""
-    if not track_type:
-        return "all"
-    
-    track_type = track_type.strip().lower()
-    
-    if track_type not in VALID_TRACK_TYPES:
-        raise ValidationError(
-            f"Tipo no válido: {track_type}. Permitidos: {', '.join(VALID_TRACK_TYPES)}",
-            "track_type"
-        )
-    
-    return track_type
-
-
-def validate_genre(genre: str) -> str:
-    """Valida y sanitiza un género"""
-    genre = sanitize_string(genre, max_length=100, field_name="genre")
-    
-    # Capitalizar primera letra de cada palabra
-    if genre:
-        genre = ' '.join(word.capitalize() for word in genre.split())
-    
-    return genre
-
-
 # ============================================================================
 # VALIDACIÓN DE IDs
 # ============================================================================
@@ -354,7 +201,6 @@ def validate_track_id(track_id: str) -> str:
 # MIDDLEWARE DE RATE LIMITING
 # ============================================================================
 
-from collections import defaultdict
 import time
 import threading
 
@@ -465,10 +311,6 @@ class RateLimiter:
         return max(0, self.max_requests - used)
 
 
-# Backward-compat alias
-SimpleRateLimiter = RateLimiter
-
-
 # Instancia global del rate limiter
 rate_limiter = RateLimiter(max_requests=60, window_seconds=60)
 
@@ -503,6 +345,56 @@ def artwork_online_allowed(client_ip: str) -> bool:
     por que ser visible para quien solo esta mirando su biblioteca.
     """
     return artwork_online_limiter.is_allowed(client_ip)
+
+
+class TopeDelCuerpo:
+    """Corta una petición demasiado grande ANTES de leerla (ASGI).
+
+    Cada ruta mira el tamaño de lo que recibe, pero cuando su código empieza
+    la petición ya está leída entera: un fichero de 2 GB pasaba por el disco
+    del servidor (o por la memoria, si era JSON) antes del «demasiado grande»."""
+
+    def __init__(self, app, maximo: int, maximo_json: int):
+        self.app, self.maximo, self.maximo_json = app, maximo, maximo_json
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http':
+            return await self.app(scope, receive, send)
+        cabeceras = dict(scope.get('headers') or [])
+        es_json = b'json' in (cabeceras.get(b'content-type') or b'').lower()
+        tope = self.maximo_json if es_json else self.maximo
+        try:
+            largo = int(cabeceras.get(b'content-length') or 0)
+        except ValueError:
+            largo = 0
+        if largo > tope:
+            await send({'type': 'http.response.start', 'status': 413,
+                        'headers': [(b'content-type', b'application/json'),
+                                    (b'connection', b'close')]})
+            await send({'type': 'http.response.body',
+                        'body': b'{"detail": "Demasiado grande"}'})
+            return
+        leido = 0
+
+        async def recibir():
+            # Sin Content-Length (a trozos) se cuenta según llega.
+            nonlocal leido
+            mensaje = await receive()
+            if mensaje['type'] == 'http.request':
+                leido += len(mensaje.get('body') or b'')
+                if leido > tope:
+                    return {'type': 'http.disconnect'}
+            return mensaje
+
+        await self.app(scope, recibir, send)
+
+
+# Los errores y los eventos que manda la app (`/client-error`,
+# `/client-event`): sin credencial, y cada uno es una fila en `analysis.db`. Un
+# aparato manda unas decenas por sesión; esto solo para un bucle.
+TELEMETRIA_MAX_POR_MIN = int(os.getenv('TELEMETRIA_MAX_POR_MIN', '240'))
+telemetria_limiter = RateLimiter(
+    max_requests=TELEMETRIA_MAX_POR_MIN, window_seconds=60)
 
 
 # ── El margen de disco de lo que se sube sin credencial ──────────────────
